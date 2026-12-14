@@ -1111,7 +1111,10 @@ package body GNATLLVM.Instructions is
    --  A return inside a wasm catchpad funclet is illegal: control must first
    --  leave the funclet via catchret.  Convert it to "catchret to a fresh
    --  continuation block, then ret there".  Clears Current_Funclet because
-   --  the continuation runs outside the funclet.
+   --  the continuation runs outside the funclet.  Only the ret itself does,
+   --  though: whatever is emitted next (the cleanup of an inner block, the
+   --  statements after a conditional return) is still part of the handler, so
+   --  callers must restore Current_Funclet once they've emitted the ret.
 
    procedure Exit_Funclet_For_Return;
 
@@ -1128,9 +1131,12 @@ package body GNATLLVM.Instructions is
    end Exit_Funclet_For_Return;
 
    procedure Build_Ret (V : GL_Value) is
+      Saved_Funclet : constant Value_T := Current_Funclet;
+
    begin
       Exit_Funclet_For_Return;
       Discard (Build_Ret (IR_Builder, +V));
+      Set_Current_Funclet (Saved_Funclet);
    end Build_Ret;
 
    --------------------
@@ -1138,9 +1144,12 @@ package body GNATLLVM.Instructions is
    --------------------
 
    procedure Build_Ret_Void is
+      Saved_Funclet : constant Value_T := Current_Funclet;
+
    begin
       Exit_Funclet_For_Return;
       Discard (Build_Ret_Void (IR_Builder));
+      Set_Current_Funclet (Saved_Funclet);
    end Build_Ret_Void;
 
    -----------------------
