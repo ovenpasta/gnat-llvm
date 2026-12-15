@@ -501,6 +501,8 @@ def main():
     tools = Toolchain(args)
     if not shutil.which(tools.tool("gnatmake")):
         sys.exit(f"error: {tools.tool('gnatmake')} not found")
+    if tools.runner and not shutil.which(str(tools.runner[0])):
+        sys.exit(f"error: {tools.runner[0]} not in PATH")
 
     suite = Suite(args, tools)
     print("Preparing support files...", flush=True)
