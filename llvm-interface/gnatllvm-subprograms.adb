@@ -50,6 +50,7 @@ with GNATLLVM.Types;             use GNATLLVM.Types;
 with GNATLLVM.Types.Create;      use GNATLLVM.Types.Create;
 with GNATLLVM.Utils;             use GNATLLVM.Utils;
 with GNATLLVM.Variables;         use GNATLLVM.Variables;
+with GNATLLVM.Wrapper;           use GNATLLVM.Wrapper;
 
 with CCG; use CCG;
 
@@ -1160,10 +1161,17 @@ package body GNATLLVM.Subprograms is
       end if;
 
       Entry_Block_Allocas := Get_Current_Position;
+
+      --  Catch the exceptions that would otherwise escape from the main
+      --  program, so that the last chance handler reports them. Native
+      --  exceptions do this on their own when they find no handler, but
+      --  not with SEH, nor with WebAssembly, where a raise is a "throw"
+      --  that leaves the program if nothing catches it.
+
       Push_Block
         (At_End_Proc     => At_End_Proc (N),
          Catch_Unhandled =>
-           SEH
+           (SEH or else Wasm_EH_Enabled)
            and then not
            (No_Exception_Handlers_Set
             or else No_Exception_Propagation_Active)

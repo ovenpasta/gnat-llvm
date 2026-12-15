@@ -112,7 +112,7 @@ package body GNATLLVM.Blocks is
 
       Catch_Unhandled    : Boolean;
       --  True if this block catches unhandled exceptions. This is used for
-      --  the main subprogram on SEH targets.
+      --  the main subprogram on SEH targets and with WebAssembly exceptions.
 
       Catch_Pad          : Value_T;
       Parent_Pad         : Value_T;
@@ -775,10 +775,13 @@ package body GNATLLVM.Blocks is
                                     Void_Ty),
                              Void_GL_Type);
 
+      --  The last chance handler that this calls finalizes the library,
+      --  which raises Program_Error if a finalizer raises.
+
       Unhandler_Fn     :=
         Add_Global_Function ("__gnat_unhandled_except_handler",
                              Fn_Ty ((1 => Void_Ptr_MD), Void_Ty),
-                             Void_GL_Type);
+                             Void_GL_Type, Can_Throw => True);
 
       Reraise_Fn       :=
         Add_Global_Function ("__gnat_reraise_zcx",
@@ -1323,11 +1326,9 @@ package body GNATLLVM.Blocks is
             Position_Builder_At_End (BB);
          end loop;
 
-         --  If this block catches unhandled exceptions, dispatch the special
+         --  If this block catches unhandled exceptions (the main program's,
+         --  see GNATLLVM.Subprograms), dispatch the special
          --  __gnat_unhandled_others_value to __gnat_unhandled_except_handler.
-         --  Catch_Unhandled is currently SEH-gated (see GNATLLVM.Subprograms),
-         --  so this is unreachable on wasm today; kept for parity with the
-         --  landingpad path and correctness if wasm ever enables it.
 
          if BI.Catch_Unhandled then
             declare
@@ -1335,8 +1336,9 @@ package body GNATLLVM.Blocks is
                  Create_Basic_Block ("UNHANDLED_OTHERS");
             begin
                Position_Builder_At_End (Handler_BB);
-               Call (Unhandler_Fn, (1 => Exc_Ptr));
-               Build_Unreachable;
+               Build_Wasm_Report_Unhandled
+                 (IR_Builder, Pad_Tok, +Exc_Ptr, +Unhandler_Fn,
+                  +Unhandled_Others_Value);
 
                Position_Builder_At_End (BB);
                BB := Create_Basic_Block;

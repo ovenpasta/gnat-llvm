@@ -595,6 +595,19 @@ package GNATLLVM.Wrapper is
    --  leak across codegen sessions).  Required in addition to the exception
    --  model: the wasm backend gates funclet EH lowering on these.
 
+   procedure Build_Wasm_Report_Unhandled
+     (Bld     : Builder_T;
+      Pad     : Value_T;
+      Exc     : Value_T;
+      Handler : Value_T;
+      Clause  : Value_T)
+     with Import, Convention => C,
+          External_Name => "Build_Wasm_Report_Unhandled";
+   --  Within the catchpad Pad of the main program, report the unhandled
+   --  exception Exc by calling Handler, again for an exception that this
+   --  raises, and terminate. Clause is the exception choice of Pad, for the
+   --  catchpads for the latter. Leaves the builder in a terminated block.
+
    procedure Set_Wasm_Stack_Check (Enabled : Boolean);
    --  Whether to add code to each function that raises Storage_Error if
    --  either of the two stacks of a WebAssembly program would overflow.

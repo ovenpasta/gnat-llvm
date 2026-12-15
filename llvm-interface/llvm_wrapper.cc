@@ -679,6 +679,70 @@ Build_Wasm_Rethrow (IRBuilder<> *bld, Value *FuncletPad, BasicBlock *UnwindBB)
     }
 }
 
+// Report an exception that no handler of the program catches: call Handler,
+// __gnat_unhandled_except_handler, on Exc, from within the catchpad Pad of
+// the main program.  Natively, if that raises in turn (the last chance
+// handler finalizes the library, which reraises an exception from a
+// finalizer as Program_Error), the unwinder finds no handler and calls it
+// again, and this time it doesn't finalize anything.  WebAssembly can't tell
+// that an exception has no handler, so catch it and do the same.  If the
+// second report raises too, there is no telling where this ends, so exit as
+// the last chance handler does, but without a message.  Like Pad, the new
+// catchpads catch what Clause designates, __gnat_unhandled_others_value, and
+// not everything: a catch-all would also catch the JavaScript exception that
+// Emscripten throws to exit.
+extern "C"
+void
+Build_Wasm_Report_Unhandled (IRBuilder<> *bld, Value *Pad, Value *Exc,
+			     Function *Handler, Value *Clause)
+{
+  Function *F = bld->GetInsertBlock ()->getParent ();
+  Module *M = F->getParent ();
+  LLVMContext &Ctx = F->getContext ();
+  Function *Get_Exception
+    = Intrinsic::getOrInsertDeclaration (M, Intrinsic::wasm_get_exception);
+  FunctionCallee Terminate = M->getOrInsertFunction
+    ("__gnat_unhandled_terminate", bld->getVoidTy ());
+
+  // Call Handler on Exc from within Pad.  If that raises, return a new
+  // catchpad of Pad that catches the exception, positioned after it.
+
+  auto report = [&] (Value *Pad, Value *Exc) {
+    BasicBlock *Cont = BasicBlock::Create (Ctx, "unhandled.cont", F);
+    BasicBlock *Switch_BB = BasicBlock::Create (Ctx, "unhandled.again", F);
+    BasicBlock *Catch_BB = BasicBlock::Create (Ctx, "unhandled.catch", F);
+    OperandBundleDef Bundle ("funclet", ArrayRef<Value *> (Pad));
+
+    bld->CreateInvoke (Handler->getFunctionType (), Handler, Cont, Switch_BB,
+		       {Exc}, {Bundle});
+    bld->SetInsertPoint (Cont);
+    bld->CreateUnreachable ();
+    bld->SetInsertPoint (Switch_BB);
+    auto *Switch = bld->CreateCatchSwitch (Pad, nullptr, 1);
+    Switch->addHandler (Catch_BB);
+    bld->SetInsertPoint (Catch_BB);
+    return bld->CreateCatchPad (Switch, {Clause});
+  };
+
+  /* A catchpad that doesn't get the exception becomes a "catch_all", which
+     catches JavaScript exceptions too, and WasmEHPrepare requires one that
+     does to get the selector as well.  */
+
+  auto get_exception = [&] (Value *Pad) {
+    Value *Exc = bld->CreateCall (Get_Exception, {Pad});
+    bld->CreateCall (Intrinsic::getOrInsertDeclaration
+		       (M, Intrinsic::wasm_get_ehselector), {Pad});
+    return Exc;
+  };
+
+  Value *Again = report (Pad, Exc);
+  Value *Last = report (Again, get_exception (Again));
+  get_exception (Last);
+  bld->CreateCall (Terminate, {},
+		   {OperandBundleDef ("funclet", ArrayRef<Value *> (Last))});
+  bld->CreateUnreachable ();
+}
+
 // Turn on the WebAssembly backend's exception-handling lowering by setting the
 // internal -wasm-enable-eh (+ -wasm-use-legacy-eh) cl::opts.  Setting the
 // target-machine ExceptionModel alone is NOT sufficient through the
