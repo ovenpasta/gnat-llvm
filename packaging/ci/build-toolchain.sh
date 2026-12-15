@@ -39,7 +39,8 @@ clone () {   # clone REPO REF DIR
 step_sources () {
    clone https://github.com/gcc-mirror/gcc.git "$GCC_TAG" "$LI/gcc"
    for p in gcc-16-repinfo-accessors gcc-16-allow-reraise-no-propagation \
-            gcc-16-wasm-eh-raise-gcc; do
+            gcc-16-wasm-eh-raise-gcc \
+            gcc-16-configurable-rts-library-finalization; do
       git -C "$LI/gcc" apply "$LI/patches/$p.patch"
    done
    ln -sfn gcc/gcc/ada "$LI/gnat_src"

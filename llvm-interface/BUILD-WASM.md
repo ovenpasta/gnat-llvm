@@ -97,6 +97,7 @@ cd gnat-llvm/llvm-interface
 git -C gcc apply ../patches/gcc-16-repinfo-accessors.patch
 git -C gcc apply ../patches/gcc-16-allow-reraise-no-propagation.patch
 git -C gcc apply ../patches/gcc-16-wasm-eh-raise-gcc.patch
+git -C gcc apply ../patches/gcc-16-configurable-rts-library-finalization.patch
 ln -sf gcc/gcc/ada gnat_src
 ```
 
@@ -104,7 +105,8 @@ The first patch adds a small `Repinfo` accessor API used by
 `gnatllvm-records-debug.adb`. The other two enable the WebAssembly
 exception-handling runtimes (`gcc-16-wasm-eh-raise-gcc.patch` adapts the GNAT
 personality `raise-gcc.c` for native wasm EH); they are required to build the
-`-eh` runtimes below.
+`-eh` runtimes below. The last one makes the binder finalize library-level
+objects on the `-eh` runtimes, which are configurable runtimes.
 
 ## Step 2: Build the GNAT-LLVM Compiler
 

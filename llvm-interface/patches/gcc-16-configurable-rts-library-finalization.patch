@@ -1,0 +1,80 @@
+diff --git a/gcc/ada/bindgen.adb b/gcc/ada/bindgen.adb
+--- a/gcc/ada/bindgen.adb
++++ b/gcc/ada/bindgen.adb
+@@ -344,6 +344,22 @@
+    procedure Gen_Elab_Order (Elab_Order : Unit_Id_Array);
+    --  Generate comments showing elaboration order chosen
+ 
++   function Finalize_Library_On_Target return Boolean is
++     (not Configurable_Run_Time_On_Target
++        or else (not Suppress_Standard_Library_On_Target
++                  and then Restrictions_On_Target.Set (No_Tasking)
++                  and then not Restrictions_On_Target.Set (No_Finalization)
++                  and then not Restrictions_On_Target.Set
++                                 (No_Exception_Propagation)));
++   --  True if library-level objects are finalized at the end of the program.
++   --  For restricted run-time libraries (ZFP and Ravenscar) tasks are
++   --  non-terminating, so we do not want finalization. But a configurable
++   --  run-time library whose System forbids tasking, and that has the
++   --  standard library, finalization and exception propagation, such as the
++   --  WebAssembly ones with exceptions, does terminate, and has what the
++   --  finalization of the library needs. Only the restrictions of System
++   --  count, since the run-time library must provide that support.
++
+    procedure Gen_Finalize_Library (Elab_Order : Unit_Id_Array);
+    --  Generate a sequence of finalization calls to elaborated packages
+ 
+@@ -543,12 +559,11 @@
+       --  level for compatibility with the type used in System.Soft_Links.
+       --  The import of the soft link which performs library-level object
+       --  finalization does not work for CodePeer, so regular Ada is used in
+-      --  that case. For restricted run-time libraries (ZFP and Ravenscar)
+-      --  tasks are non-terminating, so we do not want finalization.
++      --  that case.
+ 
+       if not Suppress_Standard_Library_On_Target
+         and then not CodePeer_Mode
+-        and then not Configurable_Run_Time_On_Target
++        and then Finalize_Library_On_Target
+       then
+          WBI ("   type No_Param_Proc is access procedure;");
+          WBI ("   pragma Favor_Top_Level (No_Param_Proc);");
+@@ -873,10 +888,7 @@
+                  " ""__gnat_start_slave_cpus"");");
+          end if;
+ 
+-         --  For restricted run-time libraries (ZFP and Ravenscar)
+-         --  tasks are non-terminating, so we do not want finalization.
+-
+-         if not Configurable_Run_Time_On_Target then
++         if Finalize_Library_On_Target then
+             WBI ("");
+             WBI ("      Finalize_Library_Objects : No_Param_Proc;");
+             WBI ("      pragma Import (C, Finalize_Library_Objects, " &
+@@ -1141,12 +1153,10 @@
+          null;
+ 
+       --  If this is the main program case, attach finalize_library to the soft
+-      --  link. Do it only when not using a restricted run time, in which case
+-      --  tasks are non-terminating, so we do not want library-level
+-      --  finalization.
++      --  link.
+ 
+       elsif not Bind_For_Library
+-        and then not Configurable_Run_Time_On_Target
++        and then Finalize_Library_On_Target
+         and then not Suppress_Standard_Library_On_Target
+       then
+          WBI ("");
+@@ -2517,10 +2527,7 @@
+       --  function Get_Ada_Main_Name for details on the form of the name.
+ 
+       Needs_Library_Finalization : constant Boolean :=
+-        not Configurable_Run_Time_On_Target
+-        and then Has_Finalizer (Elab_Order);
+-      --  For restricted run-time libraries (ZFP and Ravenscar) tasks are
+-      --  non-terminating, so we do not want finalization.
++        Finalize_Library_On_Target and then Has_Finalizer (Elab_Order);
+ 
+       Bfiles : Name_Id;
+       --  Name of generated bind file (spec)
