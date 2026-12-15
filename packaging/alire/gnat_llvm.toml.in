@@ -3,7 +3,7 @@ version = "@VERSION@"
 provides = ["gnat=@VERSION@"]
 description = "GNAT-LLVM Ada compiler with WebAssembly and native runtimes"
 long-description = """
-GNAT-LLVM (GCC @VERSION@ front end, LLVM 21 back end) with prebuilt runtimes:
+GNAT-LLVM (GCC @GCC_VERSION@ front end, LLVM 21 back end) with prebuilt runtimes:
 
 - wasm32: rts-wasm, rts-wasm-eh, rts-wasm-emcc, rts-wasm-emcc-eh,
   rts-wasm-wasi-eh (and -exnref variants of the EH runtimes)

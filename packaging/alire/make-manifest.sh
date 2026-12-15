@@ -7,6 +7,9 @@
 set -eu
 
 VERSION=${VERSION:-16.1.0}
+#  The GCC release of the front end; VERSION's last digit counts toolchain
+#  builds of it
+GCC_VERSION=${GCC_VERSION:-16.1.0}
 HERE=$(cd "$(dirname "$0")" && pwd)
 IDX=$1
 shift
@@ -16,6 +19,7 @@ rm -rf "$IDX"
 mkdir -p "$CRATE_DIR"
 echo 'version = "1.4.0"' > "$IDX/index.toml"
 
-sed -e "s|@VERSION@|$VERSION|g" "$HERE/gnat_llvm.toml.in" \
+sed -e "s|@VERSION@|$VERSION|g" -e "s|@GCC_VERSION@|$GCC_VERSION|g" \
+  "$HERE/gnat_llvm.toml.in" \
   > "$CRATE_DIR/gnat_llvm-$VERSION.toml"
 cat "$@" >> "$CRATE_DIR/gnat_llvm-$VERSION.toml"
