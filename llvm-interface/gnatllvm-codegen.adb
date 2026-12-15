@@ -667,6 +667,12 @@ package body GNATLLVM.Codegen is
          Set_Wasm_EH (Enabled => Wasm_EH_On, Legacy => Legacy_Enc);
          Set_Wasm_EH_Command_Line_Options
            (Enabled => Wasm_EH_On, Legacy => Legacy_Enc);
+
+         --  The engine doesn't detect overflow of the stack in linear memory,
+         --  and a trap is the best it can do for its own. With exceptions,
+         --  -fstack-check means checking for both ourselves.
+
+         Set_Wasm_Stack_Check (Do_Stack_Check and then Wasm_EH_On);
       end;
 
       if not PIC_PIE_Set then

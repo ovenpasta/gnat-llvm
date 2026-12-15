@@ -114,6 +114,13 @@ package body GNATLLVM.Blocks is
       --  True if this block catches unhandled exceptions. This is used for
       --  the main subprogram on SEH targets.
 
+      Catch_Pad          : Value_T;
+      Parent_Pad         : Value_T;
+      --  For native WebAssembly EH, if this block contains the statements of
+      --  an exception handler, the catchpad that they run in and the funclet
+      --  pad that encloses it, if any. Control can only leave such a block by
+      --  a catchret from the catchpad.
+
    end record;
 
    type Block_Stack_Level is new Integer;
@@ -318,7 +325,11 @@ package body GNATLLVM.Blocks is
 
    procedure Build_Fixups_From_To (From, To : Block_Stack_Level);
    --  We're currently in block From and going to block To. Call any
-   --  "at end" procedures in between and restore the stack, if needed.
+   --  "at end" procedures in between and restore the stack, if needed. For
+   --  native WebAssembly EH, also leave the funclet of each exception handler
+   --  in between. This makes the current funclet that of block To, for the
+   --  branch or return that the caller emits next. The caller must restore
+   --  the current funclet afterwards.
 
    procedure Emit_Handlers (Block : Block_Stack_Level);
    --  Generate the parts of a block at level Block used for exception
@@ -491,7 +502,9 @@ package body GNATLLVM.Blocks is
                            At_Entry_Start     =>
                              Get_Current_Position = Entry_Block_Allocas,
                            Lifetime_List      => null,
-                           Catch_Unhandled    => Catch_Unhandled));
+                           Catch_Unhandled    => Catch_Unhandled,
+                           Catch_Pad          => No_Value_T,
+                           Parent_Pad         => No_Value_T));
 
    end Push_Block;
 
@@ -653,14 +666,25 @@ package body GNATLLVM.Blocks is
 
    procedure Build_Fixups_From_To (From, To : Block_Stack_Level)
    is
-      Stack_Save : GL_Value := No_GL_Value;
+      Stack_Save  : GL_Value := No_GL_Value;
+      Unprotected : array (To + 1 .. From) of Boolean;
 
    begin
       --  We're going from block From to block To. Run fixups for any blocks
       --  we pass and then restore the outermost stack pointer.
 
       for J in reverse To + 1 .. From loop
+         Unprotected (J) := Block_Stack.Table (J).Unprotected;
+
          if not Block_Stack.Table (J).Unprotected or else J = From then
+            --  With funclets, an exception raised by the code we emit here
+            --  must not unwind to the pad of this block or of one we've
+            --  already left: we may no longer be in that pad's parent.
+
+            if Wasm_EH_Enabled then
+               Block_Stack.Table (J).Unprotected := True;
+            end if;
+
             --  Process any ends of variable lifetimes
 
             declare
@@ -682,7 +706,25 @@ package body GNATLLVM.Blocks is
             if Present (Block_Stack.Table (J).Stack_Save) then
                Stack_Save := Block_Stack.Table (J).Stack_Save;
             end if;
+
+            --  If this is an exception handler, leave its funclet
+
+            if Present (Block_Stack.Table (J).Catch_Pad) then
+               declare
+                  Next_BB : constant Basic_Block_T :=
+                    Create_Basic_Block ("catchret");
+
+               begin
+                  Build_Catch_Ret (Block_Stack.Table (J).Catch_Pad, Next_BB);
+                  Set_Current_Funclet (Block_Stack.Table (J).Parent_Pad);
+                  Position_Builder_At_End (Next_BB);
+               end;
+            end if;
          end if;
+      end loop;
+
+      for J in Unprotected'Range loop
+         Block_Stack.Table (J).Unprotected := Unprotected (J);
       end loop;
 
       --  If we crossed a saved stack pointer and we aren't returning out of
@@ -1084,17 +1126,16 @@ package body GNATLLVM.Blocks is
       --  (e.g. a controlled object whose finalization is wrapped by an outer
       --  handler), the new pad must be parented to that enclosing pad rather
       --  than "within none", and its unwind must match the parent's.  We save
-      --  the enclosing funclet/unwind on entry and RESTORE them on exit (not
-      --  clear to none), so a sibling nested region emitted afterwards still
-      --  sees the right enclosing funclet.  At top level there is none, so the
-      --  parent pad is ConstantTokenNone.
+      --  the enclosing funclet on entry and RESTORE it on exit (not clear to
+      --  none), so a sibling nested region emitted afterwards still sees the
+      --  right enclosing funclet.  At top level there is none, so the parent
+      --  pad is ConstantTokenNone.
       Saved_Funclet   : constant Value_T        := Current_Funclet;
-      Saved_Unwind    : constant Basic_Block_T  := Current_Funclet_Unwind;
       Enclosing_Pad   : constant Value_T        :=
         (if Present (Saved_Funclet) then Saved_Funclet else Token_None);
 
       Next_BB      : constant Basic_Block_T := Create_Basic_Block;
-      Outer_Unwind : Basic_Block_T         := No_BB_T;
+      Outer_Unwind : Basic_Block_T;
       Switch_Tok   : Value_T;
       Pad_Tok      : Value_T;
       CP_BB        : Basic_Block_T;
@@ -1153,26 +1194,14 @@ package body GNATLLVM.Blocks is
 
       --  Our unwind destination is the nearest enclosing protected block's
       --  landing pad, if any; otherwise we unwind to the caller.  This block
-      --  scan naturally yields the next enclosing cleanup/handler even when we
-      --  are nested inside a handler funclet (the enclosing block is still
-      --  "protected" while we emit code within it), so a nested cleanuppad's
-      --  cleanupret and the invokes inside it share one unwind dest, as the
-      --  funclet verifier requires.
+      --  is no longer protected, so that's what Get_Landing_Pad returns.  It
+      --  yields the next enclosing cleanup/handler even when we are nested
+      --  inside a handler funclet (the enclosing block is still "protected"
+      --  while we emit code within it), and it's also the unwind dest of the
+      --  calls we emit below, as the funclet verifier requires.
 
-      for J in reverse 1 .. Block - 1 loop
-         if (Present (Block_Stack.Table (J).At_End_Proc)
-             or else Present (Block_Stack.Table (J).EH_List))
-           and then not Block_Stack.Table (J).Unprotected
-         then
-            if No (Block_Stack.Table (J).Landing_Pad) then
-               Block_Stack.Table (J).Landing_Pad :=
-                 Create_Basic_Block ("LPAD");
-            end if;
-
-            Outer_Unwind := Block_Stack.Table (J).Landing_Pad;
-            exit;
-         end if;
-      end loop;
+      pragma Assert (BI.Unprotected);
+      Outer_Unwind := Get_Landing_Pad;
 
       if Present (BI.EH_List) or else BI.Catch_Unhandled then
 
@@ -1225,20 +1254,13 @@ package body GNATLLVM.Blocks is
          BI.Exc_Ptr := Exc_Ptr;
 
          --  Emit each handler body inside the funclet using the standard
-         --  block machinery (begin/end handler via the inner block's At_End),
-         --  terminating with catchret instead of a branch.
+         --  block machinery (begin/end handler via the inner block's At_End).
+         --  Recording the catchpad in that block makes everything that leaves
+         --  it do so by a catchret (see Build_Fixups_From_To).
 
          for J in 1 .. Clauses.Last loop
             if No (Get_Last_Instruction (Clauses.Table (J).BB)) then
                Position_Builder_At_End (Clauses.Table (J).BB);
-
-               --  Re-assert the funclet: a return in the previous handler
-               --  body cleared it via catchret interception.  Also record the
-               --  unwind dest so a bare "raise;" in the body re-propagates to
-               --  the enclosing handler.
-
-               Set_Current_Funclet (Pad_Tok);
-               Set_Current_Funclet_Unwind (Outer_Unwind);
                Push_Block;
 
                declare
@@ -1251,6 +1273,8 @@ package body GNATLLVM.Blocks is
                   BI_Inner.At_End_Parameter_2 :=
                     Call (Begin_Handler_Fn, (1 => Exc_Ptr));
                   BI_Inner.At_End_Pass_Excptr := True;
+                  BI_Inner.Catch_Pad          := Pad_Tok;
+                  BI_Inner.Parent_Pad         := Saved_Funclet;
                end;
 
                if Present (Clauses.Table (J).Param) then
@@ -1271,31 +1295,15 @@ package body GNATLLVM.Blocks is
                end if;
 
                Emit (Clauses.Table (J).Stmts);
-
-               --  Re-assert the funclet before popping: a return inside the
-               --  handler body leaves the funclet via catchret, which clears
-               --  Current_Funclet.  Pop_Block emits this inner block's
-               --  end-handler cleanup, whose cleanuppad must be parented
-               --  "within" this catchpad (not "within none") so the body's
-               --  invokes (unwinding to that cleanup) stay inside the funclet
-               --  and do not become a second, conflicting unwind edge out of
-               --  the catchpad.
-
-               Set_Current_Funclet (Pad_Tok);
-               Set_Current_Funclet_Unwind (Outer_Unwind);
                Pop_Block;
-
-               if not Are_In_Dead_Code then
-                  Build_Catch_Ret (Pad_Tok, Next_BB);
-               end if;
+               Maybe_Build_Br (Next_BB);
             end if;
          end loop;
 
          --  Dispatch from the catchpad to each handler by selector.  The
-         --  dispatch blocks live inside the catchpad funclet, so the funclet
-         --  must be active (typeid.for needs the bundle).
+         --  dispatch blocks live inside the catchpad funclet, which is still
+         --  the current one (typeid.for needs the bundle).
 
-         Set_Current_Funclet (Pad_Tok);
          Position_Builder_At_End (CP_BB);
 
          --  Seed the fall-through to the catchpad itself so that a block with
@@ -1346,9 +1354,28 @@ package body GNATLLVM.Blocks is
          --  leaves the builder on an already-terminated predecessor.
 
          Position_Builder_At_End (BB);
+         Call_At_End (Block, For_Exception => True);
          Build_Wasm_Rethrow (Pad_Tok, Outer_Unwind);
-         Set_Current_Funclet (Saved_Funclet);
-         Set_Current_Funclet_Unwind (Saved_Unwind);
+
+      elsif BI.At_End_Pass_Excptr then
+         --  This is the block of a handler's statements, and an exception
+         --  propagates out of the handler. The end handler procedure needs to
+         --  know which one: if it's a reraise of the exception being handled,
+         --  it must not be released. A cleanuppad can't tell, so catch all
+         --  exceptions (a null clause needs no call to the personality) and
+         --  rethrow.
+
+         Position_Builder_At_End (BI.Landing_Pad);
+         CP_BB      := Create_Basic_Block ("CATCHPAD");
+         Switch_Tok := Build_Catch_Switch (Enclosing_Pad, Outer_Unwind, 1);
+         Add_Catch_Handler (Switch_Tok, CP_BB);
+         Position_Builder_At_End (CP_BB);
+         Pad_Tok    :=
+           Build_Catch_Pad (Switch_Tok, (1 => Const_Null (A_Char_GL_Type)));
+         Set_Current_Funclet (Pad_Tok);
+         BI.Exc_Ptr := Wasm_Get_Exception (Pad_Tok);
+         Call_At_End (Block, For_Exception => True);
+         Build_Wasm_Rethrow (Pad_Tok, Outer_Unwind);
 
       else
          --  Cleanup-only block: cleanuppad running the At_End/Finally code.
@@ -1356,22 +1383,11 @@ package body GNATLLVM.Blocks is
          Position_Builder_At_End (BI.Landing_Pad);
          Pad_Tok := Build_Cleanup_Pad (Enclosing_Pad);
          Set_Current_Funclet (Pad_Tok);
-         Set_Current_Funclet_Unwind (Outer_Unwind);
-
-         --  A cleanuppad has no get.exception; supply a null exception pointer
-         --  so an At_End that passes the exception (e.g. end_handler) still
-         --  gets its full argument list.
-
-         if BI.At_End_Pass_Excptr then
-            BI.Exc_Ptr := Const_Null (A_Char_GL_Type);
-         end if;
-
          Call_At_End (Block, For_Exception => True);
          Build_Cleanup_Ret (Pad_Tok, Outer_Unwind);
-         Set_Current_Funclet (Saved_Funclet);
-         Set_Current_Funclet_Unwind (Saved_Unwind);
       end if;
 
+      Set_Current_Funclet (Saved_Funclet);
       Position_Builder_At_End (Next_BB);
    end Emit_Handlers_Wasm;
 
@@ -1762,6 +1778,7 @@ package body GNATLLVM.Blocks is
         (if EH_Work and then not At_Dead then Create_Basic_Block else No_BB_T);
       Lifetimes : A_Lifetime_Data            := BI.Lifetime_List;
       Next      : A_Lifetime_Data;
+      Funclet   : constant Value_T           := Current_Funclet;
 
       procedure Free is new Ada.Unchecked_Deallocation (Lifetime_Data,
                                                         A_Lifetime_Data);
@@ -1776,6 +1793,7 @@ package body GNATLLVM.Blocks is
       if not At_Dead then
          Build_Fixups_From_To (Depth, Depth - 1);
          Maybe_Build_Br (Next_BB);
+         Set_Current_Funclet (Funclet);
       end if;
 
       --  Output the landing pad, handlers, and related exception data and
@@ -1800,6 +1818,7 @@ package body GNATLLVM.Blocks is
                Build_Fixups_From_To (Depth, Depth - 1);
                OB.From_Block := Depth - 1;
                OB.Made_BB    := Get_Insert_Block;
+               Set_Current_Funclet (Funclet);
                Position_Builder_At_End (Current_BB);
             end if;
          end;
@@ -1843,10 +1862,11 @@ package body GNATLLVM.Blocks is
    begin
       --  On wasm with native EH, a bare re-raise inside a handler funclet
       --  must continue unwinding via llvm.wasm.rethrow, not the Itanium
-      --  __gnat_reraise_zcx path.
+      --  __gnat_reraise_zcx path.  Like a call, it unwinds to the innermost
+      --  protected block, which may be one within the handler.
 
       if Wasm_EH_Enabled and then Present (Current_Funclet) then
-         Build_Wasm_Rethrow (Current_Funclet, Current_Funclet_Unwind);
+         Build_Wasm_Rethrow (Current_Funclet, Get_Landing_Pad);
          return;
       end if;
 
@@ -1984,6 +2004,7 @@ package body GNATLLVM.Blocks is
          LI         : Label_Data renames Label_Info.Table (L_Idx);
          Current_BB : constant Basic_Block_T := Get_Insert_Block;
          Orig_BB    : constant Basic_Block_T := LI.Orig_BB;
+         Funclet    : constant Value_T       := Current_Funclet;
 
       begin
          --  If we're getting this label to take its address, ignore any
@@ -2004,6 +2025,7 @@ package body GNATLLVM.Blocks is
                Position_Builder_At_End (LI.Fixup_BB);
                Build_Fixups_From_To (Depth, LI.Block_Depth);
                Build_Br (Orig_BB);
+               Set_Current_Funclet (Funclet);
                Position_Builder_At_End (Current_BB);
             end if;
 
@@ -2213,6 +2235,7 @@ package body GNATLLVM.Blocks is
       Current_BB : constant Basic_Block_T    := Get_Insert_Block;
       EPT_Index  : constant Exit_Point_Level := Find_Exit_Point (N);
       EPT        : Exit_Point renames Exit_Points.Table (EPT_Index);
+      Funclet    : constant Value_T          := Current_Funclet;
 
    begin
       --  If this entry doesn't correspond to a fixup from the current block,
@@ -2224,6 +2247,7 @@ package body GNATLLVM.Blocks is
          Position_Builder_At_End (EPT.Exit_BB);
          Build_Fixups_From_To (Block_Stack.Last, EPT.Block_Depth);
          Build_Br (EPT.Orig_BB);
+         Set_Current_Funclet (Funclet);
          Position_Builder_At_End (Current_BB);
       end if;
 

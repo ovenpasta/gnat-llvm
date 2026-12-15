@@ -595,6 +595,17 @@ package GNATLLVM.Wrapper is
    --  leak across codegen sessions).  Required in addition to the exception
    --  model: the wasm backend gates funclet EH lowering on these.
 
+   procedure Set_Wasm_Stack_Check (Enabled : Boolean);
+   --  Whether to add code to each function that raises Storage_Error if
+   --  either of the two stacks of a WebAssembly program would overflow.
+
+   function Build_Wasm_Stack_Available
+     (Bld : Builder_T; Ty : Type_T) return Value_T
+     with Import, Convention => C,
+          External_Name => "Build_Wasm_Stack_Available";
+   --  The number of bytes, of integer type Ty, that can still be allocated
+   --  on the linear memory stack.
+
    function Get_Target_Default_CPU (Triple : String) return String;
 
    function Get_Default_Address_Space

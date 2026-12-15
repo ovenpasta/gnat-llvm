@@ -14,10 +14,13 @@
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/DIBuilder.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
@@ -47,6 +50,8 @@
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
 #include "llvm/Transforms/Scalar/LoopRotation.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/SSAUpdater.h"
 #include "llvm-c/Core.h"
 #include "llvm-c/DebugInfo.h"
 
@@ -963,6 +968,506 @@ OurLoopPass::run (Loop &L, LoopAnalysisManager &LAM,
   return PreservedAnalyses::all ();
 }
 
+// Native WebAssembly exception handling state.  Off by default so the
+// existing No_Exception_Propagation wasm build is unchanged; the front-end
+// EH profile / build knob turns it on (see GNATLLVM.Codegen).  g_wasm_eh_legacy
+// selects the legacy encoding (default) vs the new exnref encoding.
+static bool g_wasm_eh_enabled = false;
+static bool g_wasm_eh_legacy = true;
+
+/* Work around code generation bugs of LLVM's WebAssembly back end with code
+   that runs after a catchret and that the catchpad dominates, as happens
+   when the code it protects always raises, or when an optimization such as
+   jump threading copies code that only the handler reaches:
+
+   - Rethrowing, with either encoding.  WebAssemblyLateEHPrepare takes the
+     exception that llvm.wasm.rethrow rethrows to be that of the nearest EH
+     pad that it finds by going up the predecessors, except those that end
+     with a catchret, rather than the one of its funclet bundle.  It finds
+     none for the "raise;" in
+
+       when E2 =>
+          begin raise E1; exception when E1 => null; end;
+          raise;
+
+     and the back end crashes with the exnref encoding, and emits a
+     "rethrow" with a depth that doesn't designate a "catch", which the
+     engine rejects, with the legacy one.
+
+   - Unwinding, with the legacy encoding.  WebAssemblyCFGStackify lays out
+     all the blocks that a catchpad dominates in its "catch", including those
+     after the catchret.  If the catchswitch unwinds elsewhere than to the
+     enclosing "try", it wraps the whole try-catch in a "try-delegate"
+     (fixCatchUnwindMismatches), which also redirects the exceptions raised by
+     that code, which unwinds to another pad.
+
+   So look for code after a catchret that its catchpad dominates and that
+   either rethrows or (legacy only) unwinds to a pad that the catchpad doesn't
+   dominate, other than the one that the catchswitch unwinds to.  Add a
+   branch to the target of the catchret that is never taken, from a block of
+   its funclet that dominates the catchswitch, so that the catchpad no longer
+   dominates that code and the search above finds the right EH pad.  This
+   must be done after optimization, and the condition must be opaque.  The
+   back end drops the normal edges of the calls that don't return, which may
+   make the catchpad dominate more code, so drop them first.  */
+
+/* Return the unwind destination of the terminator of BB, if any.  */
+
+static BasicBlock *
+get_unwind_dest (BasicBlock *BB)
+{
+  Instruction *T = BB->getTerminator ();
+
+  if (auto *II = dyn_cast<InvokeInst> (T))
+    return II->getUnwindDest ();
+  else if (auto *CSI = dyn_cast<CatchSwitchInst> (T))
+    return CSI->getUnwindDest ();
+  else if (auto *CRI = dyn_cast<CleanupReturnInst> (T))
+    return CRI->getUnwindDest ();
+  else
+    return nullptr;
+}
+
+/* If Ret is a catchret whose target needs the above, return the block from
+   which to add a branch.  Otherwise, return null.  */
+
+static BasicBlock *
+find_catchret_branch_block (CatchReturnInst *Ret, DominatorTree &DT,
+			    bool Legacy)
+{
+  CatchPadInst *Pad = Ret->getCatchPad ();
+  CatchSwitchInst *Switch = Pad->getCatchSwitch ();
+  BasicBlock *PadBB = Pad->getParent ();
+  SmallVector<BasicBlock *, 16> Worklist (1, Ret->getSuccessor ());
+  SmallPtrSet<BasicBlock *, 16> Seen;
+  bool Found = false;
+
+  while (!Worklist.empty () && !Found)
+    {
+      BasicBlock *BB = Worklist.pop_back_val ();
+
+      if (BB == PadBB || !DT.dominates (PadBB, BB) || !Seen.insert (BB).second)
+	continue;
+
+      BasicBlock *Unwind = get_unwind_dest (BB);
+      Found = (Legacy && Unwind != nullptr
+	       && Unwind != Switch->getUnwindDest ()
+	       && !DT.dominates (PadBB, Unwind));
+      for (Instruction &I : *BB)
+	if (auto *CB = dyn_cast<CallBase> (&I);
+	    CB && CB->getIntrinsicID () == Intrinsic::wasm_rethrow)
+	  Found = true;
+      append_range (Worklist, successors (BB));
+    }
+
+  if (!Found)
+    return nullptr;
+
+  /* The new branch must be in the same funclet as its target, which is the
+     one that contains the catchswitch, and can't replace the terminator of
+     an EH pad.  */
+
+  auto Colors = colorEHFunclets (*Ret->getFunction ());
+  BasicBlock *Color = Colors[Ret->getSuccessor ()].front ();
+  auto *Node = DT.getNode (Switch->getParent ())->getIDom ();
+
+  while (Node != nullptr
+	 && (isa<CatchSwitchInst> (Node->getBlock ()->getTerminator ())
+	     || Colors[Node->getBlock ()].front () != Color))
+    Node = Node->getIDom ();
+
+  return Node == nullptr ? nullptr : Node->getBlock ();
+}
+
+/* Rewrite the uses of the values of F that their definitions no longer
+   dominate because of an added branch that is never taken.  */
+
+static void
+repair_ssa (Function &F)
+{
+  DominatorTree DT (F);
+  SmallVector<std::pair<Instruction *, SmallVector<Use *, 4>>, 16> Broken;
+
+  for (Instruction &I : instructions (F))
+    {
+      SmallVector<Use *, 4> Uses;
+
+      for (Use &U : I.uses ())
+	if (!DT.dominates (&I, U))
+	  Uses.push_back (&U);
+
+      if (!Uses.empty ())
+	Broken.emplace_back (&I, Uses);
+    }
+
+  for (auto &[I, Uses] : Broken)
+    {
+      BasicBlock *DefBB = I->getParent ();
+
+      /* The result of an invoke is only available in its normal dest.  */
+
+      if (auto *II = dyn_cast<InvokeInst> (I))
+	{
+	  DefBB = II->getNormalDest ();
+	  if (DefBB->getSinglePredecessor () == nullptr)
+	    {
+	      /* This can only fail if the normal dest is an EH pad.  */
+	      DefBB = SplitCriticalEdge (II, 0);
+	      if (DefBB == nullptr)
+		report_fatal_error ("cannot split the normal edge of an invoke");
+	    }
+	}
+
+      SSAUpdater Updater;
+      Updater.Initialize (I->getType (), I->getName ());
+      Updater.AddAvailableValue (&F.getEntryBlock (),
+				 PoisonValue::get (I->getType ()));
+      Updater.AddAvailableValue (DefBB, I);
+      for (Use *U : Uses)
+	Updater.RewriteUse (*U);
+    }
+}
+
+/* Make the code after the calls of F that don't return unreachable.  */
+
+static void
+remove_noreturn_edges (Function &F)
+{
+  SmallVector<CallBase *, 8> Calls;
+  bool Changed = false;
+
+  for (Instruction &I : instructions (F))
+    if (auto *CB = dyn_cast<CallBase> (&I); CB && CB->doesNotReturn ())
+      Calls.push_back (CB);
+
+  for (CallBase *CB : Calls)
+    if (auto *II = dyn_cast<InvokeInst> (CB))
+      {
+	BasicBlock *Normal = II->getNormalDest ();
+
+	if (!isa<UnreachableInst> (Normal->getFirstNonPHIOrDbg ()))
+	  {
+	    BasicBlock *New = BasicBlock::Create
+	      (F.getContext (), "noreturn", &F, Normal);
+
+	    new UnreachableInst (F.getContext (), New);
+	    Normal->removePredecessor (II->getParent ());
+	    II->setNormalDest (New);
+	    Changed = true;
+	  }
+      }
+    else if (!CB->isTerminator ()
+	     && !isa<UnreachableInst> (CB->getNextNode ()))
+      {
+	changeToUnreachable (CB->getNextNode ());
+	Changed = true;
+      }
+
+  if (Changed)
+    removeUnreachableBlocks (F);
+}
+
+static void
+fix_catchret_dominance (Function &F, bool Legacy)
+{
+  bool Changed;
+
+  if (!F.hasPersonalityFn ())
+    return;
+
+  remove_noreturn_edges (F);
+
+  do
+    {
+      DominatorTree DT (F);
+
+      Changed = false;
+      for (BasicBlock &BB : F)
+	{
+	  auto *Ret = dyn_cast<CatchReturnInst> (BB.getTerminator ());
+
+	  if (Ret == nullptr || !DT.isReachableFromEntry (&BB))
+	    continue;
+
+	  BasicBlock *From = find_catchret_branch_block (Ret, DT, Legacy);
+
+	  if (From == nullptr)
+	    continue;
+
+	  BasicBlock *To = Ret->getSuccessor ();
+	  BasicBlock *Rest = SplitBlock (From, From->getTerminator ());
+	  IRBuilder<> Bld (From->getTerminator ());
+	  Type *Int32 = Bld.getInt32Ty ();
+	  InlineAsm *Asm
+	    = InlineAsm::get (FunctionType::get (Int32, {Int32}, false), "",
+			      "=r,0", false);
+	  SmallVector<OperandBundleDef, 1> Bundles;
+
+	  /* In a funclet, a call needs the funclet bundle.  The new branch is
+	     in the one of the target of the catchret, which is the parent of
+	     the catchswitch.  */
+
+	  Value *Pad = Ret->getCatchSwitchParentPad ();
+	  if (!isa<ConstantTokenNone> (Pad))
+	    Bundles.emplace_back ("funclet", ArrayRef<Value *> (Pad));
+	  Value *Never = Bld.CreateIsNotNull
+	    (Bld.CreateCall (Asm, {Bld.getInt32 (0)}, Bundles));
+	  MDNode *Weights = MDBuilder (F.getContext ()).createBranchWeights
+	    (1, 1 << 20);
+
+	  for (PHINode &Phi : To->phis ())
+	    Phi.addIncoming (PoisonValue::get (Phi.getType ()), From);
+	  Bld.CreateCondBr (Never, To, Rest, Weights);
+	  From->getTerminator ()->eraseFromParent ();
+	  repair_ssa (F);
+	  Changed = true;
+	  break;
+	}
+    }
+  while (Changed);
+}
+
+/* Stack checking for WebAssembly, for -fstack-check.  A program has two
+   stacks, and overflowing either is a trap or worse, not something that a
+   handler could catch:
+
+   - The one in linear memory, which holds the objects whose address is taken.
+     Nothing stops it from growing into the static data or wrapping around, but
+     the linker defines symbols for its bounds, so compare against those.
+
+   - The call stack of the engine, with the locals of each active function.
+     It can't be accessed, nor its size known, so keep an account of an
+     estimate of how much of it is used, with a limit that is below what
+     engines provide by default (about 1 MB for browsers and Node.js, 512 KB
+     for wasmtime).  A program can define __gnat_wasm_call_stack_max itself if
+     it knows better.
+
+   This is done after optimization, so that there's one check for each actual
+   function and the estimate is for the code that we'll generate.  */
+
+static bool g_wasm_stack_check = false;
+
+/* Room that raising the exception needs in the linear memory stack, and what
+   we leave free: twice that, as functions that don't have this check, such as
+   those of the runtime, may be active as well.  */
+static const uint64_t wasm_raise_stack_size = 8 * 1024;
+static const uint64_t wasm_stack_reserve = 2 * wasm_raise_stack_size;
+
+static const unsigned wasm_call_stack_max = 480 * 1024;
+
+extern "C"
+void
+Set_Wasm_Stack_Check (bool Enabled)
+{
+  g_wasm_stack_check = Enabled;
+}
+
+static Value *
+get_wasm_stack_bound (IRBuilder<> &Bld, const char *Name, Type *IntPtr)
+{
+  Module *M = Bld.GetInsertBlock ()->getModule ();
+  auto *G = cast<GlobalVariable> (M->getOrInsertGlobal (Name,
+							Bld.getInt8Ty ()));
+
+  G->setVisibility (GlobalValue::HiddenVisibility);
+  return Bld.CreatePtrToInt (G, IntPtr);
+}
+
+/* Return, as a value of type Ty, the number of bytes that can be allocated on
+   the linear memory stack, or 0 if it's already in the reserved part.  */
+
+extern "C"
+Value *
+Build_Wasm_Stack_Available (IRBuilder<> *bld, Type *Ty)
+{
+  Type *IntPtr = bld->getIntPtrTy
+    (bld->GetInsertBlock ()->getModule ()->getDataLayout ());
+  Value *SP = bld->CreatePtrToInt (bld->CreateStackSave (), IntPtr);
+  Value *Limit = bld->CreateAdd
+    (get_wasm_stack_bound (*bld, "__stack_low", IntPtr),
+     ConstantInt::get (IntPtr, wasm_stack_reserve));
+
+  return bld->CreateZExtOrTrunc
+    (bld->CreateBinaryIntrinsic (Intrinsic::usub_sat, SP, Limit), Ty);
+}
+
+/* Estimate how many bytes of the engine's call stack an activation of F uses.
+   Baseline compilers give each local its own 8-byte slot (16 for a vector).
+   Values that are used just once, in the block that computes them, usually
+   don't need a local.  */
+
+static unsigned
+estimate_wasm_frame_size (Function &F)
+{
+  unsigned Size = 64;
+  auto add = [&] (Value &V) {
+    Size += V.getType ()->isVectorTy () ? 16 : 8;
+  };
+
+  for (Argument &A : F.args ())
+    add (A);
+  for (Instruction &I : instructions (F))
+    if (!I.use_empty () && !I.getType ()->isTokenTy ()
+	&& !isa<AllocaInst> (I)
+	&& (!I.hasOneUse () || I.isUsedOutsideOfBlock (I.getParent ())))
+      add (I);
+
+  return Size;
+}
+
+/* The check may raise an exception, so before optimization, put a call that
+   may do so where it will be.  Otherwise the optimizer may decide that the
+   function doesn't raise any, so that its callers don't need to handle them.
+   Once inlined, such a call no longer marks the start of a function, but
+   still keeps the inlined code from being deemed not to raise, which is
+   right, since it had a check.  */
+
+static const char wasm_stack_check_point[] = "__gnat_wasm_stack_check_point";
+
+static void
+add_wasm_stack_check_point (Function &F)
+{
+  Module *M = F.getParent ();
+  IRBuilder<> Bld (&*F.getEntryBlock ().getFirstNonPHIOrDbgOrAlloca ());
+  FunctionCallee Point = M->getOrInsertFunction
+    (wasm_stack_check_point, Bld.getVoidTy ());
+
+  cast<Function> (Point.getCallee ())->setDoesNotAccessMemory ();
+  F.removeFnAttr (Attribute::NoUnwind);
+  Bld.CreateCall (Point);
+}
+
+static void
+add_wasm_stack_check (Function &F)
+{
+  SmallVector<CallBase *, 16> Calls;
+  SmallVector<ReturnInst *, 4> Returns;
+  SmallVector<CallBase *, 4> Points;
+  bool Has_Alloca = false;
+
+  for (Instruction &I : instructions (F))
+    if (auto *CB = dyn_cast<CallBase> (&I))
+      {
+	Function *Callee = CB->getCalledFunction ();
+
+	if (Callee != nullptr && Callee->getName () == wasm_stack_check_point)
+	  Points.push_back (CB);
+	else if (!CB->isInlineAsm () && CB->getIntrinsicID () == 0)
+	  Calls.push_back (CB);
+      }
+    else if (auto *RI = dyn_cast<ReturnInst> (&I))
+      Returns.push_back (RI);
+    else if (isa<AllocaInst> (I))
+      Has_Alloca = true;
+
+  /* The check replaces the calls that we put in.  */
+
+  for (CallBase *CB : Points)
+    {
+      if (auto *II = dyn_cast<InvokeInst> (CB))
+	CB = changeToCall (II);
+      CB->eraseFromParent ();
+    }
+
+  if (Calls.empty () && !Has_Alloca)
+    return;
+
+  /* Put the check after the static allocations, which must all remain in the
+     entry block.  */
+
+  BasicBlock *Entry = &F.getEntryBlock ();
+  BasicBlock::iterator Pos = Entry->begin ();
+  for (Instruction &I : make_early_inc_range (*Entry))
+    if (auto *AI = dyn_cast<AllocaInst> (&I); AI && AI->isStaticAlloca ())
+      {
+	if (&*Pos == AI)
+	  ++Pos;
+	else
+	  AI->moveBefore (Pos);
+      }
+
+  unsigned Size = estimate_wasm_frame_size (F);
+  Module *M = F.getParent ();
+  LLVMContext &Ctx = F.getContext ();
+  BasicBlock *Rest = SplitBlock (Entry, Pos);
+  BasicBlock *Overflow = BasicBlock::Create (Ctx, "stack.overflow", &F, Rest);
+  IRBuilder<> Bld (Entry->getTerminator ());
+  Type *Int32 = Bld.getInt32Ty ();
+  Type *IntPtr = Bld.getIntPtrTy (M->getDataLayout ());
+
+  /* If the frame is so large that the stack pointer wrapped around, it's
+     above the upper bound.  Nothing has been written to the frame yet.  */
+
+  Value *Frame = Bld.CreateIntrinsic (Intrinsic::frameaddress,
+				      {Bld.getPtrTy ()}, {Bld.getInt32 (0)});
+  Value *Low = get_wasm_stack_bound (Bld, "__stack_low", IntPtr);
+  Value *Limit
+    = Bld.CreateAdd (Low, ConstantInt::get (IntPtr, wasm_stack_reserve));
+  Value *High = get_wasm_stack_bound (Bld, "__stack_high", IntPtr);
+  Value *Frame_Addr = Bld.CreatePtrToInt (Frame, IntPtr);
+  Value *Full = Bld.CreateICmpUGT (Bld.CreateSub (Frame_Addr, Limit),
+				   Bld.CreateSub (High, Limit));
+
+  /* Each function sets the account to its own value before a call, which also
+     corrects it after an exception, and restores that of its caller when it
+     returns.  */
+
+  if (!Calls.empty ())
+    {
+      auto get_global = [&] (const char *Name, unsigned Init) {
+	GlobalVariable *G = M->getGlobalVariable (Name);
+
+	if (G == nullptr)
+	  G = new GlobalVariable (*M, Int32, false, GlobalValue::WeakAnyLinkage,
+				  Bld.getInt32 (Init), Name);
+	return G;
+      };
+      GlobalVariable *Used = get_global ("__gnat_wasm_call_stack_used", 0);
+      GlobalVariable *Max
+	= get_global ("__gnat_wasm_call_stack_max", wasm_call_stack_max);
+      Value *Caller_Used = Bld.CreateLoad (Int32, Used);
+      Value *Our_Used = Bld.CreateAdd (Caller_Used, Bld.getInt32 (Size));
+
+      Full = Bld.CreateOr (Full, Bld.CreateICmpUGT
+			   (Our_Used, Bld.CreateLoad (Int32, Max)));
+
+      for (CallBase *CB : Calls)
+	IRBuilder<> (CB).CreateStore (Our_Used, Used);
+      for (ReturnInst *RI : Returns)
+	IRBuilder<> (RI).CreateStore (Caller_Used, Used);
+    }
+
+  Bld.CreateCondBr (Full, Overflow, Rest,
+		    MDBuilder (Ctx).createBranchWeights (1, 1 << 20));
+  Entry->getTerminator ()->eraseFromParent ();
+
+  /* If our frame doesn't leave enough room to raise the exception, or isn't
+     even in the stack, give it up: set the stack pointer to where there is
+     enough room by allocating the (possibly negative) difference.  The back
+     end doesn't update __stack_pointer for llvm.stackrestore until after the
+     next call, but does for an allocation.  The store keeps the latter from
+     being deleted.  */
+
+  Bld.SetInsertPoint (Overflow);
+  Value *Raise_Limit
+    = Bld.CreateAdd (Low, ConstantInt::get (IntPtr, wasm_raise_stack_size));
+  Value *No_Room = Bld.CreateICmpUGT (Bld.CreateSub (Frame_Addr, Raise_Limit),
+				      Bld.CreateSub (High, Raise_Limit));
+  AllocaInst *Move = Bld.CreateAlloca
+    (Bld.getInt8Ty (),
+     Bld.CreateSelect (No_Room, Bld.CreateSub (Frame_Addr, Raise_Limit),
+		       ConstantInt::get (IntPtr, 16)));
+  Move->setAlignment (Align (16));
+  Bld.CreateStore (Bld.getInt8 (0), Move, true);
+  Bld.CreateCall
+    (M->getOrInsertFunction ("__gnat_raise_from_signal_handler",
+			     Bld.getVoidTy (), Bld.getPtrTy (),
+			     Bld.getPtrTy ()),
+     {M->getOrInsertGlobal ("storage_error", Bld.getInt8Ty ()),
+      Bld.CreateGlobalString ("stack overflow")});
+  Bld.CreateUnreachable ();
+}
+
 extern "C"
 LLVMBool
 LLVM_Optimize_Module (Module *M, TargetMachine *TM, int CodeOptLevel,
@@ -1093,7 +1598,22 @@ LLVM_Optimize_Module (Module *M, TargetMachine *TM, int CodeOptLevel,
   if (NeedLoopInfo)
     MPM.addPass (createModuleToFunctionPassAdaptor
 		 (createFunctionToLoopPassAdaptor (OurLoopPass ())));
+  if (g_wasm_stack_check)
+    for (Function &F : *M)
+      if (!F.isDeclaration ())
+	add_wasm_stack_check_point (F);
+
   MPM.run (*M, MAM);
+
+  for (Function &F : *M)
+    if (!F.isDeclaration ())
+      {
+	if (g_wasm_stack_check)
+	  add_wasm_stack_check (F);
+	if (g_wasm_eh_enabled)
+	  fix_catchret_dominance (F, g_wasm_eh_legacy);
+      }
+
   return 0;
 }
 
@@ -1525,13 +2045,6 @@ Is_Wasm (const char *Target)
   return TargetTriple.getArch () == Triple::wasm32
          || TargetTriple.getArch () == Triple::wasm64;
 }
-
-// Native WebAssembly exception handling state.  Off by default so the
-// existing No_Exception_Propagation wasm build is unchanged; the front-end
-// EH profile / build knob turns it on (see GNATLLVM.Codegen).  g_wasm_eh_legacy
-// selects the legacy encoding (default) vs the new exnref encoding.
-static bool g_wasm_eh_enabled = false;
-static bool g_wasm_eh_legacy = true;
 
 // Booleans are exchanged with Ada as the 1-byte LLVM_Bool type (see
 // GNATLLVM), so use C++ bool here to match its size/ABI (like Has_SEH).

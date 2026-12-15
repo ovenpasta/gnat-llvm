@@ -312,6 +312,17 @@ package body GNATLLVM.Wrapper is
       Set_Wasm_EH_C ((if Enabled then 1 else 0), (if Legacy then 1 else 0));
    end Set_Wasm_EH;
 
+   --------------------------
+   -- Set_Wasm_Stack_Check --
+   --------------------------
+
+   procedure Set_Wasm_Stack_Check (Enabled : Boolean) is
+      procedure Set_Wasm_Stack_Check_C (Enabled : LLVM_Bool)
+        with Import, Convention => C, External_Name => "Set_Wasm_Stack_Check";
+   begin
+      Set_Wasm_Stack_Check_C (if Enabled then 1 else 0);
+   end Set_Wasm_Stack_Check;
+
    ---------------------
    -- Wasm_EH_Enabled --
    ---------------------

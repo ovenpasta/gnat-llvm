@@ -38,6 +38,7 @@ with GNATLLVM.Subprograms;  use GNATLLVM.Subprograms;
 with GNATLLVM.Types.Create; use GNATLLVM.Types.Create;
 with GNATLLVM.Utils;        use GNATLLVM.Utils;
 with GNATLLVM.Variables;    use GNATLLVM.Variables;
+with GNATLLVM.Wrapper;      use GNATLLVM.Wrapper;
 
 with CCG; use CCG;
 
@@ -732,6 +733,30 @@ package body GNATLLVM.Types is
                                        U_Div (Size_Const_Int (Max_Alloc),
                                               Get_Type_Size (Element_GT))),
                                 N, SE_Object_Too_Large);
+
+            --  Nothing detects an overflow of the stack in linear memory of
+            --  a WebAssembly program. The check that each function makes is
+            --  only for what it allocates when it's entered, so check that
+            --  there's enough room.
+
+            if Wasm_EH_Enabled then
+               declare
+                  Elt_Size : constant ULL :=
+                    ABI_Size_Of_Type
+                      (Module_Data_Layout, +Type_Of (Element_GT));
+                  --  What each element takes in the allocation below, in
+                  --  bytes (at least one, even for a sub-byte type)
+
+               begin
+                  if Elt_Size /= 0 then
+                     Emit_Raise_Call_If
+                       (I_Cmp (Int_UGT, Num_Elts,
+                               U_Div (Wasm_Stack_Available,
+                                      Size_Const_Int (Elt_Size))),
+                        N, SE_Object_Too_Large);
+                  end if;
+               end;
+            end if;
          end if;
       end if;
 

@@ -1682,6 +1682,7 @@ package body GNATLLVM.Subprograms is
         (if   Present (Expr) and then Nkind (Expr) = N_Identifier
          then Entity (Expr) else Empty);
       V    : GL_Value                  := No_GL_Value;
+      Pad  : Value_T;
 
    begin
       --  Start by handling our expression, if any. Note that we ignore
@@ -1740,8 +1741,12 @@ package body GNATLLVM.Subprograms is
          pragma Assert (RK = None);
       end if;
 
-      --  Now generate any neded fixups for this return
+      --  Now generate any neded fixups for this return. For native
+      --  WebAssembly EH, they leave the funclets of any exception handlers
+      --  that we're in, but only for the return itself: what we emit after
+      --  it is still in the innermost of those handlers.
 
+      Pad := Current_Funclet;
       Emit_Fixups_For_Return;
 
       --  Now see what the actual return value of this LLVM function should be
@@ -1781,6 +1786,7 @@ package body GNATLLVM.Subprograms is
          end Struct;
       end case;
 
+      Set_Current_Funclet (Pad);
    end Emit_Return_Statement;
 
    ---------------------------------
