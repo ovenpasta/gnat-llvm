@@ -2,6 +2,9 @@ GNAT LLVM
 =========
 
 [![release](https://github.com/ovenpasta/gnat-llvm/actions/workflows/release.yml/badge.svg)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/release.yml)
+[![ACATS native](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-native.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-native.yml)
+[![ACATS gcc](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-gcc.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-gcc.yml)
+[![ACATS wasi](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-wasi.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-wasi.yml)
 
 This is an Ada compiler based on LLVM, connecting the GNAT front-end to the
 LLVM code generator to generate LLVM bitcode for Ada and to open the LLVM
@@ -135,6 +138,7 @@ Additional docs
 - GCC 15 compiler migration notes: [llvm-interface/PORTING-GCC15.md](llvm-interface/PORTING-GCC15.md)
 - Separate runtime packaging support: [llvm-interface/SEPARATE-RUNTIMES.md](llvm-interface/SEPARATE-RUNTIMES.md)
 - WebAssembly runtime build workflow: [llvm-interface/BUILD-WASM.md](llvm-interface/BUILD-WASM.md)
+- Running ACATS: [testsuite/gcc-acats/README.md](testsuite/gcc-acats/README.md)
 
 Targets and Runtimes
 --------------------

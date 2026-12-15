@@ -1,0 +1,22 @@
+#  ACATS on GNAT LLVM for wasm32-wasip1, under node:wasi
+
+name: ACATS wasi
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: acats-wasi-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  acats:
+    uses: ./.github/workflows/acats.yml
+    with:
+      target: wasi

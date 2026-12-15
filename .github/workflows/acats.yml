@@ -1,0 +1,131 @@
+#  Run ACATS 4 (testsuite/gcc-acats) on one target; any failing test fails the
+#  job.  Called by acats-gcc.yml, acats-native.yml and acats-wasi.yml: they are
+#  separate workflows because a status badge shows a whole workflow.
+#
+#  Unlike release.yml, which needs a static LLVM and an old glibc, this uses
+#  Debian's LLVM 21 packages and so does not have to build LLVM.
+
+name: ACATS
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: "gcc, native or wasi"
+        type: string
+        required: true
+
+env:
+  WASI_SDK: "34"  # as in release.yml
+  #  The GNAT whose front end GNAT LLVM is built from
+  GNAT_FSF: "16.1.0-1"
+  GNAT_SHA: 9f74f58a827a2ad40dd84c72a413e75ea52888e0d8f7e252fba4d26762402703
+  GPRBUILD_FSF: "26.0.0-1"
+  GPRBUILD_SHA: e3f27f2515ec04d963f6badade6595993b1c091ba15d1919a7c75aad1b7ed49b
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  acats:
+    name: ${{ inputs.target }}
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 180
+    steps:
+      - name: Install packages
+        run: |
+          echo 'deb http://deb.debian.org/debian trixie-backports main' \
+            > /etc/apt/sources.list.d/backports.list
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git make python3 libc6-dev
+          if [ "${{ inputs.target }}" != gcc ]; then
+            apt-get install -y --no-install-recommends -t trixie-backports \
+              llvm-21-dev libclang-21-dev clang-21 lld-21
+            echo /usr/lib/llvm-21/bin >> "$GITHUB_PATH"
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Install GNAT and gprbuild
+        run: |
+          fetch () {  # fetch NAME VERSION SHA256
+            curl -sSfL -o pkg.tar.gz "https://github.com/alire-project/GNAT-FSF-builds/releases/download/$1-$2/$1-x86_64-linux-$2.tar.gz"
+            echo "$3  pkg.tar.gz" | sha256sum -c -
+            mkdir -p "/opt/$1" && tar -C "/opt/$1" --strip-components=1 -xzf pkg.tar.gz
+            rm pkg.tar.gz
+            echo "/opt/$1/bin" >> "$GITHUB_PATH"
+          }
+          fetch gnat "$GNAT_FSF" "$GNAT_SHA"
+          fetch gprbuild "$GPRBUILD_FSF" "$GPRBUILD_SHA"
+
+      - name: Fetch sources
+        run: packaging/ci/build-toolchain.sh sources
+
+      - name: Build compiler and native runtime
+        if: inputs.target != 'gcc'
+        run: |
+          make -C llvm-interface PROCS="$(nproc)" \
+            LLVM_CONFIG=/usr/lib/llvm-21/bin/llvm-config \
+            CLANG_LINK_LIB=clangBasic llvm_target="$(gcc -dumpmachine)" \
+            gnatlib-automated
+
+      - name: Install Node.js
+        if: inputs.target == 'wasi'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build WASI runtime
+        if: inputs.target == 'wasi'
+        run: |
+          WASI_URL=https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-$WASI_SDK
+          for f in wasi-sysroot libclang_rt; do
+            curl -sSfL "$WASI_URL/$f-$WASI_SDK.0.tar.gz" | tar -C /opt -xzf -
+          done
+          {
+            echo "WASI_SYSROOT=/opt/wasi-sysroot-$WASI_SDK.0"
+            echo "WASI_BUILTINS=/opt/libclang_rt-$WASI_SDK.0/wasm32-unknown-wasip1/libclang_rt.builtins.a"
+          } >> "$GITHUB_ENV"
+          make -C llvm-interface -o build -o setup PROCS="$(nproc)" \
+            LLVM_CONFIG=/usr/lib/llvm-21/bin/llvm-config \
+            CLANG_LINK_LIB=clangBasic llvm_target="$(gcc -dumpmachine)" \
+            WASM_CC=/usr/lib/llvm-21/bin/clang \
+            WASI_CC=/usr/lib/llvm-21/bin/clang \
+            WASI_SYSROOT="/opt/wasi-sysroot-$WASI_SDK.0" \
+            LLVM_RANLIB=/usr/lib/llvm-21/bin/llvm-ranlib \
+            wasm-wasi-eh
+
+      - name: Run ACATS
+        run: |
+          args=(--target "${{ inputs.target }}")
+          if [ "${{ inputs.target }}" = wasi ]; then
+            args+=(--rts llvm-interface/lib/gnat-llvm/wasm32/rts-wasm-wasi-eh)
+          fi
+          #  "shell: bash" sets pipefail, so a failing test fails this step
+          python3 testsuite/gcc-acats/gcc_acats.py "${args[@]}" | tee acats.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f acats.txt ]; then
+            { echo "### ACATS 4, ${{ inputs.target }}"; echo '```'
+              sed '/^Results:/,$d' acats.txt
+              echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload results and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acats-${{ inputs.target }}
+          path: |
+            testsuite/gcc-acats/work/*/results.txt
+            testsuite/gcc-acats/work/*/support.log
+            testsuite/gcc-acats/work/*/tests/*/*/*.log
+          if-no-files-found: ignore
