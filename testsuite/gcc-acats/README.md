@@ -23,6 +23,14 @@ The sysroot and builtins are those of wasi-sdk, the version in
 `.github/workflows/release.yml`. `--builtins` is for a clang without its own
 wasm32-wasip1 builtins, such as Debian's.
 
+WebAssembly with an Emscripten runtime, linked by `emcc` and run under node:
+
+    ./gcc_acats.py --target emcc --emcc .../emscripten/emcc \
+      --rts ../../llvm-interface/lib/gnat-llvm/wasm32/rts-wasm-emcc-eh
+
+`--emcc` defaults to `$EMCC`. For both wasi and emcc, the exception encoding
+(legacy or exnref) follows from the runtime's name.
+
 The host GNAT itself, as a control (a test that fails here too says nothing
 about GNAT LLVM):
 
@@ -39,4 +47,7 @@ Results
 leaves out something it needs, such as tasking. It does not count as a failure,
 so watch the number of such tests: 836 for WASI.
 
-The exit status is 1 if any test fails.
+A test fails if it reports a failure or no result, or if it exits with an error
+or hangs even after reporting success (`BADEXIT`, `TIMEOUT`). Three tests,
+listed in `MUST_RAISE`, must instead end with an unhandled exception, shown in
+the output. The exit status is 1 if any test fails.

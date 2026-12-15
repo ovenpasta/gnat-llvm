@@ -9,6 +9,8 @@ WebAssembly target.
 Targets:
   native  llvm-gnatmake, native runtime
   wasi    llvm-gnatmake for wasm32-wasip1, run under node:wasi
+  emcc    llvm-gnatmake for wasm32 with an Emscripten runtime, linked by
+          emcc and run under node
   gcc     the GNAT (GCC) found in PATH.  This is the control: what fails
           here is the fault of the test or of this script, not of GNAT LLVM
 
@@ -46,6 +48,9 @@ C_OBJECTS = {
     "cxb3024": ["cxb30240"],
 }
 
+# Tests that must end with an unhandled exception, which the output shows
+MUST_RAISE = {"eb4011a", "eb4012a", "eb4014a"}
+
 # Units that gnatchop extracts but that are superseded within the same test
 REMOVE = {
     "ca1020e": ["ca1020e_func1.adb", "ca1020e_func2.adb",
@@ -71,6 +76,7 @@ OUTCOMES = {
     "UNSUPPORTED": "needs something the runtime leaves out",
     "FAIL": "ran and reported a failure",
     "NORESULT": "ran but did not report a result",
+    "BADEXIT": "reported success, but did not end as required",
     "TIMEOUT": "did not finish in time",
     "BUILD": "did not build",
     "CRASH": "compiler crash",
@@ -127,11 +133,46 @@ class Toolchain:
         else:
             self.prefix = str(args.bindir.resolve()) + "/llvm-"
 
-        if args.target == "wasi":
-            for what, value in (("--rts", args.rts),
-                                ("--sysroot", args.sysroot)):
+        if args.target in ("wasi", "emcc"):
+            needed = [("--rts", args.rts)]
+            if args.target == "wasi":
+                needed.append(("--sysroot", args.sysroot))
+            for what, value in needed:
                 if not value or not Path(value).is_dir():
-                    sys.exit(f"error: target wasi needs {what} DIRECTORY")
+                    sys.exit(f"error: target {args.target} needs {what} "
+                             "DIRECTORY")
+            #  The compiler takes the exception encoding from the environment,
+            #  and it must match the one the runtime was built with
+            exnref = Path(args.rts).name.endswith("-exnref")
+            self.env = dict(os.environ,
+                            GNAT_WASM_EH="exnref" if exnref else "legacy")
+            self.make_args = [f"--RTS={Path(args.rts).resolve()}"]
+
+        if args.target == "emcc":
+            if not args.emcc or not shutil.which(args.emcc):
+                sys.exit("error: target emcc needs --emcc or $EMCC")
+            triple = "--target=wasm32"
+            self.cc_args = [triple]
+            self.compile_args.append(triple)
+            #  gnatlink compiles the binder file and links with the same
+            #  driver: emcc_link.sh hands the compilation to llvm-gcc and the
+            #  link to emcc.
+            self.link_args = [f"--GCC={HERE / 'emcc_link.sh'}"]
+            self.env.update(
+                EMCC=str(Path(shutil.which(args.emcc)).resolve()),
+                LLVM_GCC=self.tool("gcc"),
+                EMCC_COMPILE_FLAGS=" ".join([triple, *self.make_args]),
+                EMCC_LINK_FLAGS=" ".join(
+                    ["-fwasm-exceptions", "-sALLOW_MEMORY_GROWTH=1",
+                     "-sSTACK_SIZE=16777216", "-sNODERAWFS=1",
+                     "-sEXIT_RUNTIME=1"]
+                    + (["-sWASM_LEGACY_EXCEPTIONS=0"] if exnref else [])),
+                #  Outside the work directory, which is erased on each run
+                EM_CACHE=str(args.work.resolve().parent / "em-cache"))
+            self.runner = ["node"]
+            self.exe = ".js"
+
+        elif args.target == "wasi":
             triple = "--target=wasm32-wasip1"
             sysroot = f"--sysroot={Path(args.sysroot).resolve()}"
             self.cc_args = [triple, sysroot]
@@ -146,13 +187,7 @@ class Toolchain:
                 self.builtins = Path(args.builtins).resolve()
                 self.link_args.append(
                     f"-resource-dir={args.work.resolve() / 'clang'}")
-            self.make_args = [f"--RTS={Path(args.rts).resolve()}"]
             self.runner = ["node", "--no-warnings", HERE / "run_wasi.mjs"]
-            #  The compiler takes the exception encoding from the environment,
-            #  and it must match the one the runtime was built with
-            self.env = dict(os.environ, GNAT_WASM_EH=(
-                "exnref" if Path(args.rts).name.endswith("-exnref")
-                else "legacy"))
             self.exe = ".wasm"
         else:
             self.cc_args = []
@@ -163,6 +198,11 @@ class Toolchain:
         return self.prefix + name
 
     def cc(self, source):
+        if self.target == "emcc":
+            exnref = self.env["GNAT_WASM_EH"] == "exnref"
+            return [self.env["EMCC"], "-c", "-" + self.opt, "-fwasm-exceptions",
+                    *(["-sWASM_LEGACY_EXCEPTIONS=0"] if exnref else []),
+                    source]
         return [self.tool("gcc"), "-c", "-" + self.opt, *self.cc_args, source]
 
     def make(self, main, output=None, flags=(), objects=()):
@@ -339,16 +379,33 @@ class Suite:
 
         status, out = run([*self.tools.runner, exe], rundir, log,
                           self.timeout)
-        return self.classify(status, out)
+        return self.classify(status, out, name in MUST_RAISE)
 
     @staticmethod
-    def classify(status, out):
+    def classify(status, out, must_raise=False):
         #  The last verdict counts: the cz tests exercise the package that
         #  reports results, and have it report failures first.
-        verdicts = re.findall(r"^(====|\+\+\+\+|!!!!|\*\*\*\*) ", out, re.M)
+        verdicts = list(re.finditer(r"^(====|\+\+\+\+|!!!!|\*\*\*\*) ", out,
+                                    re.M))
         if verdicts:
-            return {"====": "PASS", "++++": "NA", "!!!!": "TENTATIVE",
-                    "****": "FAIL"}[verdicts[-1]]
+            outcome = {"====": "PASS", "++++": "NA", "!!!!": "TENTATIVE",
+                       "****": "FAIL"}[verdicts[-1].group(1)]
+            #  What happens after the verdict counts too: a crash or a hang
+            #  there is a failure, and so is the lack of one where the test
+            #  requires that the program end with an unhandled exception
+            if outcome in GOOD:
+                if status is None:
+                    return "TIMEOUT"
+                if must_raise:
+                    #  The report of the unhandled exception, which ends the
+                    #  program after the verdict
+                    raised = re.search(r"^raised [A-Z_.]+ ",
+                                       out[verdicts[-1].end():], re.M)
+                    if status == 0 or not raised:
+                        return "BADEXIT"
+                elif status != 0:
+                    return "BADEXIT"
+            return outcome
         if "asking not implemented" in out:
             return "UNSUPPORTED"
         return "TIMEOUT" if status is None else "NORESULT"
@@ -364,7 +421,7 @@ class Suite:
             if not self.keep:
                 where = self.tests / chapter / name
                 for f in where.iterdir():
-                    if f.suffix in (".o", ".ali", ".wasm") \
+                    if f.suffix in (".o", ".ali", ".wasm", ".js") \
                             or os.access(f, os.X_OK) and not f.suffix:
                         f.unlink()
         shutil.rmtree(rundir, ignore_errors=True)
@@ -408,7 +465,7 @@ def main():
     parser.add_argument("tests", nargs="*",
                         help="chapters (c3, cxa) or test name prefixes "
                         "(default: all)")
-    parser.add_argument("--target", choices=("native", "wasi", "gcc"),
+    parser.add_argument("--target", choices=("native", "wasi", "emcc", "gcc"),
                         default="native")
     parser.add_argument("--bindir", type=Path,
                         default=ROOT / "llvm-interface/bin",
@@ -420,6 +477,8 @@ def main():
                         help="compiler-rt builtins library to link wasi "
                         "programs with, if clang doesn't have its own "
                         "(default: $WASI_BUILTINS)")
+    parser.add_argument("--emcc", default=os.environ.get("EMCC"),
+                        help="emcc for target emcc (default: $EMCC)")
     parser.add_argument("-O", dest="opt", default="2", metavar="LEVEL")
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
     parser.add_argument("--timeout", type=int, default=300,
