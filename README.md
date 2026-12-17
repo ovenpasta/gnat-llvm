@@ -56,7 +56,7 @@ To build GNAT LLVM from sources, follow these steps:
 
 - Obtain the Ada bindings for LLVM:
 
-      git clone https://github.com/AdaCore/llvm-bindings.git
+      git clone --branch llvm-21 https://github.com/AdaCore/llvm-bindings.git
 
   Note that there's no need to regenerate the bindings unless you change LLVM.
 
@@ -150,8 +150,9 @@ All runtimes are installed under `llvm-interface/` after building.
 |---------------------|---------------------------------|----------------------------------------------|
 | Native              | `make`                          | `lib/gnat-llvm/<triple>/rts-native/`         |
 | ZFP                 | `make zfp`                      | `lib/gnat-llvm/<triple>/rts-zfp/`            |
-| WASM standalone     | `make wasm`                     | `lib/gnat-llvm/wasm32/rts-wasm/`             |
-| WASM Emscripten     | `make wasm-emcc`                | `lib/gnat-llvm/wasm32/rts-wasm-emcc/`        |
+| WASM standalone     | `make wasm`, `make wasm-eh`     | `lib/gnat-llvm/wasm32/rts-wasm[-eh]/`        |
+| WASM Emscripten     | `make wasm-emcc`, `make wasm-emcc-eh` | `lib/gnat-llvm/wasm32/rts-wasm-emcc[-eh]/` |
+| WASM WASI           | `make wasm-wasi-eh`             | `lib/gnat-llvm/wasm32/rts-wasm-wasi-eh/`     |
 | CCG                 | `make ccg`                      | `lib/gnat-llvm/<triple>/rts-ccg/`            |
 | LLVM bitcode        | `make gnatlib-bc`               | `.bc` files alongside native `adalib/`       |
 | SymCC               | `make gnatlib-symcc-automated`  | `lib/gnat-llvm/<triple>/rts-native/`         |
@@ -162,15 +163,17 @@ All runtimes are installed under `llvm-interface/` after building.
 support, tasking, or exceptions.
 
 **WASM** builds require AdaWebPack (https://github.com/ovenpasta/adawebpack),
-a separate repository checked out as `llvm-interface/adawebpack_src/`. Two
-runtimes are provided: standalone TLSF (`rts-wasm`) and Emscripten-delegating
-(`rts-wasm-emcc`). Select a runtime with `--RTS=`; see
+a separate repository checked out as `llvm-interface/adawebpack_src/`. There
+are standalone runtimes (`rts-wasm`, `rts-wasm-eh`), runtimes on Emscripten's
+libc (`rts-wasm-emcc`, `rts-wasm-emcc-eh`) and a WASI runtime
+(`rts-wasm-wasi-eh`, for wasm32-wasip1). Select a runtime with `--RTS=`; see
 [llvm-interface/BUILD-WASM.md](llvm-interface/BUILD-WASM.md) for details.
 
 On WASM, Ada exceptions propagate for real (raise/catch across frames,
 finalization, `Exception_Name`/`Message`/`Identity`) using native WebAssembly
-exception handling. Build the EH runtimes with `make wasm-emcc-eh` (Emscripten)
-or `make wasm-eh` (standalone). The legacy `try`/`catch` encoding is the
+exception handling, with the `-eh` runtimes: `make wasm-eh` (standalone),
+`make wasm-emcc-eh` (Emscripten) or `make wasm-wasi-eh` (WASI, which needs a
+wasi-libc sysroot in `WASI_SYSROOT`). The legacy `try`/`catch` encoding is the
 default; set `GNAT_WASM_EH=exnref` to use the standardized exnref encoding
 instead. The plain `rts-wasm` / `rts-wasm-emcc` runtimes stay
 `No_Exception_Propagation` (local handlers only).

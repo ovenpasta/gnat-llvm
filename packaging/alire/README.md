@@ -6,7 +6,8 @@ Users: add the index and see its README for usage,
 
 Two crates make GNAT-LLVM usable from Alire:
 
-- `gnat_llvm` - binary toolchain crate (provides `gnat=16.1.0`): the
+- `gnat_llvm` - binary toolchain crate (provides `gnat` at its own version,
+  e.g. `gnat=16.1.3`): the
   compiler, the native and all wasm32 runtimes, and (in release builds) a
   bundled static `clang` / `wasm-ld`. Defined here.
 - `adawebpack` - source crate with the Web API bindings; its manifest is
@@ -123,10 +124,11 @@ machine.
    llvm-bindings, adawebpack and bb-runtimes; the Production compiler
    linked statically against LLVM; the native runtime; all wasm32 runtimes
    (legacy and exnref) with emsdk 5.0.2 and wasi-sysroot 34.
-4. `make-dist.sh` with the bundled LLVM tools and the release URL, then a
-   wasm32 and a native smoke test.
+4. `make-dist.sh` with the bundled LLVM tools and the release URL, then
+   smoke tests of the standalone wasm32 (`hello_wasm`), WASI (`hello_wasi`)
+   and native runtimes.
 5. The release job merges the per-platform origin blocks into
-   `gnat_llvm-16.1.0.toml` and creates a draft GitHub release with the
+   `gnat_llvm-<version>.toml` and creates a draft GitHub release with the
    tarballs and the manifest.
 
 After publishing the draft release, add its `gnat_llvm-<version>.toml` to
