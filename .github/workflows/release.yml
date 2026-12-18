@@ -21,7 +21,7 @@ on:
         default: false
 
 env:
-  CRATE_VERSION: "16.1.4"  # GCC 16.1.0; last digit = toolchain build, as gnat_native
+  CRATE_VERSION: "16.1.5"  # GCC 16.1.0; last digit = toolchain build, as gnat_native
   LLVM_VERSION: "21.1.8"
   EMSDK_VERSION: "5.0.2"
   WASI_SDK: "34"
