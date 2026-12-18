@@ -9,6 +9,8 @@
 #    CC, CXX       host compilers (use GNAT's gcc/g++ so LLVM and the GNAT-LLVM
 #                  C++ parts share one libstdc++)
 #    JOBS          parallel jobs (default: nproc)
+#    TARGETS       LLVM backends (default: both hosts, WebAssembly and the
+#                  embedded targets below)
 
 set -eu
 
@@ -21,6 +23,16 @@ case $(uname -m) in
    x86_64)        HOST_TARGET=X86 ;;
    aarch64|arm64) HOST_TARGET=AArch64 ;;
    *)             echo "unsupported host: $(uname -m)" >&2; exit 1 ;;
+esac
+
+#  Every toolchain has the same backends, whatever its host: either host,
+#  WebAssembly, and embedded ARM (Cortex-M and -A), RISC-V, AVR and MSP430.
+#  Xtensa is left out: LLVM 21's experimental backend cannot yet compile
+#  Ada with run-time checks.
+TARGETS=${TARGETS:-X86;AArch64;ARM;RISCV;AVR;MSP430;WebAssembly}
+case ";$TARGETS;" in
+   *";$HOST_TARGET;"*) ;;
+   *) echo "TARGETS must include the host's $HOST_TARGET" >&2; exit 1 ;;
 esac
 
 mkdir -p "$WORK"
@@ -40,7 +52,7 @@ cmake -G Ninja -S llvm-project/llvm -B build \
   -DCMAKE_C_COMPILER="${CC:-gcc}" \
   -DCMAKE_CXX_COMPILER="${CXX:-g++}" \
   -DLLVM_ENABLE_PROJECTS="clang;lld" \
-  -DLLVM_TARGETS_TO_BUILD="$HOST_TARGET;WebAssembly" \
+  -DLLVM_TARGETS_TO_BUILD="$TARGETS" \
   -DLLVM_ENABLE_ASSERTIONS=OFF \
   -DLLVM_ENABLE_ZLIB=OFF \
   -DLLVM_ENABLE_ZSTD=OFF \

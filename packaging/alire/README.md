@@ -118,15 +118,17 @@ machine.
 1. GNAT 15.2 and gprbuild from GNAT-FSF-builds (the binaries behind
    Alire's `gnat_native` / `gprbuild`; glibc 2.35 baseline, so the
    toolchain runs wherever Alire's own GNAT does).
-2. `build-llvm.sh`: LLVM 21 + clang + lld, static, host + WebAssembly
-   targets, no zlib/zstd/libxml2/terminfo; cached between runs.
+2. `build-llvm.sh`: LLVM 21 + clang + lld, static, with the X86, AArch64,
+   WebAssembly, ARM, RISC-V, AVR and MSP430 backends on both hosts, no
+   zlib/zstd/libxml2/terminfo; cached between runs.
 3. `build-toolchain.sh sources compiler wasm`: GCC 16.1.0 + local patches,
    llvm-bindings, adawebpack and bb-runtimes; the Production compiler
    linked statically against LLVM; the native runtime; all wasm32 runtimes
    (legacy and exnref) with emsdk 5.0.2 and wasi-sysroot 34.
 4. `make-dist.sh` with the bundled LLVM tools and the release URL, then
    smoke tests of the standalone wasm32 (`hello_wasm`), WASI (`hello_wasi`)
-   and native runtimes.
+   and native runtimes, and of code generation for each bundled backend
+   (there are no runtimes for the embedded targets yet).
 5. The release job merges the per-platform origin blocks into
    `gnat_llvm-<version>.toml` and creates a draft GitHub release with the
    tarballs and the manifest.

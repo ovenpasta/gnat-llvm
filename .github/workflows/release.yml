@@ -131,6 +131,26 @@ jobs:
           URL_BASE="https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}" \
             packaging/alire/make-dist.sh "$RUNNER_TEMP/dist"
 
+      - name: Smoke test (cross code generation)
+        run: |
+          #  One compiler, every bundled backend: an Ada unit with run-time
+          #  checks must compile to an object for each target.  There are
+          #  no runtimes for these targets yet, so this is code generation
+          #  only.
+          T=$(ls -d "$RUNNER_TEMP"/dist/stage/gnat_llvm-*)
+          mkdir -p "$RUNNER_TEMP/cross" && cd "$RUNNER_TEMP/cross"
+          printf 'package Q is\n   type Buf is array (1 .. 8) of Integer;\n   function Sum (B : Buf) return Integer;\nend Q;\n' > q.ads
+          printf 'package body Q is\n   function Sum (B : Buf) return Integer is\n      S : Integer := 0;\n   begin\n      for X of B loop\n         S := S + X;\n      end loop;\n      return S;\n   end Sum;\nend Q;\n' > q.adb
+          for tr in x86_64-pc-linux-gnu aarch64-linux-gnu thumbv7em-none-eabi \
+                    armv7a-none-eabi aarch64-none-elf riscv32-unknown-elf \
+                    riscv64-unknown-elf avr-unknown-unknown msp430-unknown-elf \
+                    wasm32; do
+            rm -f q.o q.ali
+            PATH=$T/bin:$PATH GNAT_LLVM_PREFIX=$T llvm-gcc -c -O2 --target="$tr" q.adb
+            test -s q.o
+            echo "$tr: ok"
+          done
+
       - name: Smoke test (wasm32 and native)
         run: |
           T=$(ls -d "$RUNNER_TEMP"/dist/stage/gnat_llvm-*)
