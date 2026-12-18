@@ -120,7 +120,8 @@ class Toolchain:
     def __init__(self, args):
         self.target = args.target
         self.opt = args.opt
-        self.compile_args = [f"-{args.opt}", "-gnatws"]
+        self.compile_args = [f"-{args.opt}", "-gnatws",
+                             *(["-g"] if args.debug else [])]
         self.link_args = []
         self.make_args = []
         self.runner = []
@@ -479,6 +480,8 @@ def main():
                         "(default: $WASI_BUILTINS)")
     parser.add_argument("--emcc", default=os.environ.get("EMCC"),
                         help="emcc for target emcc (default: $EMCC)")
+    parser.add_argument("-g", dest="debug", action="store_true",
+                        help="compile the tests with debug information")
     parser.add_argument("-O", dest="opt", default="2", metavar="LEVEL")
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
     parser.add_argument("--timeout", type=int, default=300,

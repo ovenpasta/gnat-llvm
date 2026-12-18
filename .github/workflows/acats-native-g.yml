@@ -1,0 +1,23 @@
+#  ACATS on GNAT LLVM, native x86_64, compiled with -g (debug information)
+
+name: ACATS native -g
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: acats-native-g-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  acats:
+    uses: ./.github/workflows/acats.yml
+    with:
+      target: native
+      debug: true

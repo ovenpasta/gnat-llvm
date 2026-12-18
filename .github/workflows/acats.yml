@@ -14,6 +14,10 @@ on:
         description: "gcc, native or wasi"
         type: string
         required: true
+      debug:
+        description: "compile the tests with -g"
+        type: boolean
+        default: false
 
 env:
   WASI_SDK: "34"  # as in release.yml
@@ -32,7 +36,7 @@ defaults:
 
 jobs:
   acats:
-    name: ${{ inputs.target }}
+    name: ${{ inputs.target }}${{ inputs.debug && ' -g' || '' }}
     runs-on: ubuntu-24.04
     container: debian:trixie
     timeout-minutes: 180
@@ -104,6 +108,9 @@ jobs:
       - name: Run ACATS
         run: |
           args=(--target "${{ inputs.target }}")
+          if [ "${{ inputs.debug }}" = true ]; then
+            args+=(-g)
+          fi
           if [ "${{ inputs.target }}" = wasi ]; then
             args+=(--rts llvm-interface/lib/gnat-llvm/wasm32/rts-wasm-wasi-eh)
           fi
@@ -114,7 +121,7 @@ jobs:
         if: always()
         run: |
           if [ -f acats.txt ]; then
-            { echo "### ACATS 4, ${{ inputs.target }}"; echo '```'
+            { echo "### ACATS 4, ${{ inputs.target }}${{ inputs.debug && ' -g' || '' }}"; echo '```'
               sed '/^Results:/,$d' acats.txt
               echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -123,7 +130,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: acats-${{ inputs.target }}
+          name: acats-${{ inputs.target }}${{ inputs.debug && '-g' || '' }}
           path: |
             testsuite/gcc-acats/work/*/results.txt
             testsuite/gcc-acats/work/*/support.log

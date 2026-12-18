@@ -3,6 +3,7 @@ GNAT LLVM
 
 [![release](https://github.com/ovenpasta/gnat-llvm/actions/workflows/release.yml/badge.svg)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/release.yml)
 [![ACATS native](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-native.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-native.yml)
+[![ACATS native -g](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-native-g.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-native-g.yml)
 [![ACATS gcc](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-gcc.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-gcc.yml)
 [![ACATS wasi](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-wasi.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-wasi.yml)
 

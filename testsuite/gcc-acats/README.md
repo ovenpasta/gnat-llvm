@@ -36,6 +36,9 @@ about GNAT LLVM):
 
     ./gcc_acats.py --target gcc
 
+`-g` compiles the tests with debug information, and `-O` sets the
+optimization level (default `-O2`).
+
 Give chapters or test name prefixes to run only those: `./gcc_acats.py cb c954`.
 
 Results
