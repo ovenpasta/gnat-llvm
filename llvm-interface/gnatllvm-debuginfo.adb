@@ -231,9 +231,24 @@ package body GNATLLVM.DebugInfo is
          return No_Metadata_T;
       end if;
       while Present (S) loop
-         --  For the time being only function scopes are considered.
+         --  For the time being only function scopes are considered. The
+         --  scope is that of the subprogram itself, not the current one:
+         --  the type is made when it's first needed, which may be in a
+         --  lexical block of the subprogram or in another subprogram, such
+         --  as a nested one. If the subprogram has no debug information
+         --  yet, use the CU scope.
+
          if Ekind (S) = E_Function or else Ekind (S) = E_Procedure then
-            return Current_Debug_Scope;
+            declare
+               V : constant GL_Value := Get_Value (S);
+
+            begin
+               if Present (V) and then Is_A_Function (V) then
+                  return Get_Subprogram_Debug_Metadata (V);
+               else
+                  return No_Metadata_T;
+               end if;
+            end;
          end if;
          S := Scope (S);
       end loop;
