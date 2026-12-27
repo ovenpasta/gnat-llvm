@@ -1040,7 +1040,8 @@ package body GNATLLVM.Compile is
                return Emit_Comparison (Nkind (N), Left_Opnd (N),
                                        Right_Opnd (N));
             elsif Nkind (N) in N_Op_Shift then
-               return Emit_Shift (Nkind (N), Left_Opnd (N), Right_Opnd (N));
+               return
+                 Emit_Shift (Nkind (N), GT, Left_Opnd (N), Right_Opnd (N));
             elsif Nkind (N) in N_Op_And | N_Op_Or | N_Op_Xor
               and then Is_Boolean_Type (GT)
             then

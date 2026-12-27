@@ -59,10 +59,12 @@ package GNATLLVM.Exprs is
    --  Check that V is within the bounds of N's type.
 
    function Emit_Shift
-     (Operation           : Node_Kind;
-      LHS_Node, RHS_Node  : N_Subexpr_Id) return GL_Value
-     with Pre  => Operation in N_Op_Shift, Post => Present (Emit_Shift'Result);
-   --  Handle shift and rotate operations
+     (Operation          : Node_Kind;
+      GT                 : GL_Type;
+      LHS_Node, RHS_Node : N_Subexpr_Id) return GL_Value
+     with Pre  => Operation in N_Op_Shift and then Present (GT),
+          Post => Present (Emit_Shift'Result);
+   --  Handle shift and rotate operations. GT is the type of the operation.
 
    function Emit_Binary_Operation (N : N_Binary_Op_Id) return GL_Value
      with Post => Present (Emit_Binary_Operation'Result);

@@ -734,7 +734,7 @@ package body GNATLLVM.Instructions is
          else
             declare
                L : constant Nat := Alignment (V);
-               R : constant Nat := 2 ** Integer (Get_Const_Int_Value (Count));
+               R : constant Nat := 2 ** Integer (ULL'(+Count));
 
             begin
                --  For left shifts, ensure we aren't going to overflow and

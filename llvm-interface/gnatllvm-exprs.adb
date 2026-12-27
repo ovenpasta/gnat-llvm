@@ -924,15 +924,33 @@ package body GNATLLVM.Exprs is
 
    function Emit_Shift
      (Operation          : Node_Kind;
+      GT                 : GL_Type;
       LHS_Node, RHS_Node : N_Subexpr_Id) return GL_Value
    is
       To_Left, Rotate, Arithmetic : Boolean := False;
 
-      LHS       : constant GL_Value := Emit_Expression (LHS_Node);
-      RHS       : constant GL_Value := Emit_Expression (RHS_Node);
-      N         : constant GL_Value := Convert (RHS, LHS);
-      LHS_Size  : constant GL_Value := Get_Type_Size (LHS);
-      LHS_Bits  : constant GL_Value := Convert (LHS_Size, LHS);
+      --  The shift is done in the type of the operation, not in that of the
+      --  left operand, which may be a subtype with a narrower representation
+      --  (e.g. a single bit for Unsigned_32 range 0 .. 1). But packed array
+      --  implementation types are shifted as is.
+
+      LHS_GT    : constant GL_Type  := Full_GL_Type (LHS_Node);
+      LHS       : constant GL_Value :=
+        (if   Is_Packed_Array_Impl_Type (LHS_GT)
+         then Emit_Expression (LHS_Node)
+         else Emit_Convert_Value (LHS_Node, Primitive_GL_Type (GT)));
+
+      --  Likewise, neither the type of the count nor that of LHS may be wide
+      --  enough for both the count and the width of LHS, so compare them
+      --  (and reduce the count of rotations) as Integers, and only then
+      --  convert the count to the type of LHS, as the LLVM instructions
+      --  need. The width isn't always the size (e.g. it's 5 for mod 2 ** 5).
+
+      Count     : constant GL_Value :=
+        Emit_Convert_Value (RHS_Node, Integer_GL_Type);
+      N         : constant GL_Value := Convert (Count, LHS);
+      LHS_Bits  : constant GL_Value :=
+        Const_Int (Integer_GL_Type, ULL (Int_Bits (Type_Of (LHS))));
       Result    : GL_Value          := LHS;
       Saturated : GL_Value;
 
@@ -941,7 +959,7 @@ package body GNATLLVM.Exprs is
       --  to compute this operation.
 
       if Decls_Only then
-         return Emit_Undef (Primitive_GL_Type (N));
+         return Emit_Undef (Primitive_GL_Type (LHS));
       end if;
 
       --  Extract properties for the operation we are asked to generate code
@@ -982,26 +1000,33 @@ package body GNATLLVM.Exprs is
             --  LLVM instructions return an undefined value for rotations
             --  with too many bits, so we must handle "multiple turns".
 
-            Reduced_N   : constant GL_Value := U_Rem (N, LHS_Bits);
-            Lower_Shift : constant GL_Value := LHS_Bits - Reduced_N;
-            Reduced_Low : constant GL_Value := U_Rem (Lower_Shift, LHS_Bits);
+            Reduced     : constant GL_Value := U_Rem (Count, LHS_Bits);
+            Lower_Shift : constant GL_Value := LHS_Bits - Reduced;
+            Reduced_N   : constant GL_Value := Convert (Reduced, LHS);
+            Reduced_Low : constant GL_Value :=
+              Convert (U_Rem (Lower_Shift, LHS_Bits), LHS);
             Upper       : constant GL_Value :=
-              (if   To_Left then Shl   (LHS, Reduced_N,   "rotate.upper")
+              (if   To_Left
+               then Shl (LHS, Reduced_N, "rotate.upper",
+                         Allow_Overflow => True)
                else L_Shr (LHS, Reduced_N,   "rotate.upper"));
             Lower       : constant GL_Value :=
               (if   To_Left then L_Shr (LHS, Reduced_Low, "rotate.lower")
-               else Shl   (LHS, Reduced_Low, "rotate.lower"));
+               else Shl (LHS, Reduced_Low, "rotate.lower",
+                         Allow_Overflow => True));
 
          begin
             return Build_Or (Upper, Lower, "rotate.result");
          end;
 
       else
-         --  First, compute the value using the underlying LLVM instruction
+         --  First, compute the value using the underlying LLVM instruction.
+         --  A left shift drops the high-order bits, even for signed types.
 
          Result :=
-           (if   To_Left then  Shl (LHS, N) elsif Arithmetic
-            then A_Shr (LHS, N) else L_Shr (LHS, N));
+           (if    To_Left    then Shl (LHS, N, Allow_Overflow => True)
+            elsif Arithmetic then A_Shr (LHS, N)
+            else  L_Shr (LHS, N));
 
          --  If this is a packed array implementation type, we know the
          --  shift won't overflow, so we can just use the result.
@@ -1036,7 +1061,7 @@ package body GNATLLVM.Exprs is
          --  the saturated value.
 
          return Build_Select
-           (C_If   => I_Cmp (Int_UGE, N, LHS_Bits, "is.saturated"),
+           (C_If   => I_Cmp (Int_UGE, Count, LHS_Bits, "is.saturated"),
             C_Then => Saturated,
             C_Else => Result,
             Name   => "sr.result");
