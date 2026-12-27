@@ -225,6 +225,36 @@ Usage
 
       CCG=1 llvm-gcc -c file.adb
 
+Exceptions raised by a signal
+-----------------------------
+
+The runtime turns some signals into exceptions, such as `SIGSEGV` (an invalid
+address or a stack overflow) into `Storage_Error`. As in GCC's GNAT, the
+optimizer allows for them unless checks are suppressed with `-gnatp`;
+`-fnon-call-exceptions` and `-fno-non-call-exceptions` override that. These
+switches have no effect for WebAssembly, when generating C, or if the runtime
+or restrictions rule out handling exceptions.
+
+This only matters for errors that no check detects, because it is suppressed or
+because the language has none. The checks that the language requires, for null
+for example, don't need a signal. Known differences from GCC:
+
+- The handler must be in a caller of the subprogram that gets the signal. One
+  in the same subprogram may not be found, nor may one in a subprogram that the
+  code was inlined into, depending on the calls around it. The same goes for
+  finalization. So use `No_Inline` for the subprogram with the access. Reading
+  an object to pass it by copy, or its tag for a dispatching call, is an access
+  in the caller.
+- An integer division by a zero that the optimizer can see, or of a dividend
+  that it can, may give an arbitrary result instead of a signal, if its check is
+  suppressed.
+- With `-flto`, the linker optimizes again, without allowing for signals. With
+  LLD, `-Wl,--lto-O1,-mllvm,-disable-nounwind-inference` avoids that, with
+  less optimization.
+
+As in GCC, a handler may not see the assignments that the subprogram with the
+error made before it (RM 11.6).
+
 License
 -------
 

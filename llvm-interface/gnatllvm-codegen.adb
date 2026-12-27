@@ -410,6 +410,12 @@ package body GNATLLVM.Codegen is
          No_Tail_Calls := True;
       elsif S = "-fno-builtin" then
          No_Builtins := True;
+      elsif S = "-fnon-call-exceptions" then
+         Non_Call_Exceptions := True;
+         Non_Call_Exceptions_Set := True;
+      elsif S = "-fno-non-call-exceptions" then
+         Non_Call_Exceptions := False;
+         Non_Call_Exceptions_Set := True;
       elsif S = "-fforce-activation-record-parameter" then
          Force_Activation_Record_Parameter := True;
       elsif S = "-fno-force-activation-record-parameter" then
@@ -639,6 +645,33 @@ package body GNATLLVM.Codegen is
          Direct_Access_External_Data := False;
       end if;
    end Scan_Command_Line;
+
+   --------------------------------
+   -- Non_Call_Exceptions_Active --
+   --------------------------------
+
+   function Non_Call_Exceptions_Active return Boolean is
+   begin
+      --  There are no signals in WebAssembly, C has no exceptions, and
+      --  without propagation there is no handler to reach.
+
+      if Emit_C
+        or else Is_Wasm (Normalized_Target_Triple.all)
+        or else No_Exception_Propagation_Active
+        or else No_Exception_Handlers_Set
+      then
+         return False;
+
+      --  The default is that of gigi (see gnat_init_gcc_eh): with -gnatp,
+      --  which the runtime is compiled with, do what C++ does. Unlike gigi,
+      --  we don't make an exception for the runtime of a target where
+      --  Machine_Overflows is True.
+
+      else
+         return (if   Non_Call_Exceptions_Set then Non_Call_Exceptions
+                 else not Suppress_Checks);
+      end if;
+   end Non_Call_Exceptions_Active;
 
    -----------------
    -- Early_Error --
@@ -1140,6 +1173,14 @@ package body GNATLLVM.Codegen is
                for J in 1 .. Plugins.Last loop
                   Plugins_C (J) := Plugins.Table (J).all'Address;
                end loop;
+
+               if Non_Call_Exceptions_Active
+                 and then not Set_Non_Call_Exceptions (Module)
+               then
+                  Error_Msg_N
+                    ("this version of LLVM cannot handle exceptions raised " &
+                     "by signals", GNAT_Root);
+               end if;
 
                if LLVM_Optimize_Module
                     (Module,

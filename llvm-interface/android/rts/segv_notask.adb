@@ -12,23 +12,15 @@ procedure Segv_Notask is
    Null_Ptr : Int_Access := null;
    pragma Volatile (Null_Ptr);
 
-   Never : Boolean := False;
-   pragma Volatile (Never);
-
    function Deref (P : Int_Access) return Integer;
    pragma No_Inline (Deref);
-   --  As in rts_check.adb: out of line and not known not to raise (hence
-   --  the raise on Never), so that its caller's handler runs
+   --  Out of line, as in rts_check.adb, so that its caller's handler runs
 
    function Deref (P : Int_Access) return Integer is
       pragma Suppress (Access_Check);
       Result : Integer;
       pragma Volatile (Result);
    begin
-      if Never then
-         raise Program_Error;
-      end if;
-
       Result := P.all;
       return Result;
    end Deref;

@@ -364,19 +364,26 @@ Found in Phase 2:
   call-site lookups), so it is an upstream candidate. A reviewer confirmed
   it on the device: undoing the bump at run time makes phase 2 of the
   unwinding fail again.
-- **Signal-raised exceptions are only caught by a caller's handler.** LLVM
-  has no non-call exceptions here: for the code, only calls raise. So a
-  handler around a faulting load in the same subprogram doesn't run, and
-  at `-O2` a faulting function inlined into the subprogram with the handler
-  can leave the exception unhandled. Out of line is not enough either: at
-  `-O2` LLVM finds that a function without calls can't raise (`nounwind`),
-  and a call to it then gets no handler (the first `-O2` run of the tests
-  had every signal-raised exception unhandled for that reason). This is
-  GNAT-LLVM's behaviour on every target (reproduced natively on x86_64
-  too), not Android's. The tests keep their faulting function `Deref` out
-  of line with `pragma No_Inline`, give it a `raise` behind a volatile
-  `Never` flag so that it may raise, and handle the exception in its
-  callers (checked in the IR: every call to it is an `invoke`).
+- **Signal-raised exceptions are only caught by a caller's handler.** For
+  LLVM only calls raise, on every target, not just Android. This showed in
+  two ways:
+  - At `-O2` LLVM found that a function without calls can't raise
+    (`nounwind`), and a call to it then got no handler, so the first `-O2`
+    run of the tests had every signal-raised exception unhandled. Fixed:
+    the inference is now off unless checks are suppressed with `-gnatp`
+    (`-fnon-call-exceptions` in the main README), and so is argument
+    promotion, which at `-O3` moved the faulting load to the caller, out of
+    reach of its handler. The tests no longer need a `raise` that is never
+    reached.
+  - A handler in the same subprogram as the faulting instruction may not
+    run, nor may one in a subprogram that the instruction was inlined into:
+    it depends on the calls around it. This remains, so the tests keep
+    their faulting function `Deref` out of line with `pragma No_Inline`,
+    and handle the exception in its callers. It takes a suppressed check,
+    or an invalid address, to get there: the front end's own check for null
+    is a call, which has none of these problems.
+
+  `testsuite/signal-exceptions` tests both, natively and on a device.
 - **Copy relocations.** The first executable using the shared runtime was
   refused by bionic: `COPY relocations are not supported`. In PIE code,
   GNAT-LLVM marks the Ada variables of other units `dso_local` (direct

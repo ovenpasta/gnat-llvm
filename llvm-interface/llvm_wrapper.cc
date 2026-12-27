@@ -57,6 +57,7 @@
 #include "llvm/TargetParser/RISCVTargetParser.h"
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
+#include "llvm/Transforms/IPO/ArgumentPromotion.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizer.h"
 #include "llvm/Transforms/Instrumentation/HWAddressSanitizer.h"
@@ -1433,6 +1434,44 @@ static void add_wasm_stack_check(Function &F) {
   Bld.CreateUnreachable();
 }
 
+static bool g_non_call_exceptions = false;
+
+/* Make the optimizer allow for exceptions that a signal handler raises from an
+   instruction that isn't a call, such as a load through a null pointer.  For
+   LLVM only calls may unwind, so there are three things to prevent:
+
+   - The function-attrs pass infers that a function without calls that may
+     unwind is nounwind.  The calls to it would then not be invokes, and a
+     handler around them would be ignored.  The attribute can't be blocked
+     per function, only with this option.
+
+   - An access through a null pointer is undefined, so that one known to be
+     null makes the code that leads to it unreachable.
+
+   - Argument promotion moves a load through a parameter to the callers, where
+     it's before the invoke.  LLVM_Optimize_Module skips that pass.
+
+   A handler in the function that contains the instruction (possibly because of
+   inlining) still may not be found: the call-site table only covers invokes,
+   and what is between two of them with the same landing pad.  Return false if
+   the option doesn't exist.  */
+
+extern "C" LLVMBool Set_Non_Call_Exceptions(Module *M) {
+  auto &Opts = cl::getRegisteredOptions();
+  auto It = Opts.find("disable-nounwind-inference");
+
+  if (It == Opts.end())
+    return false;
+
+  static_cast<cl::opt<bool> *>(It->second)->setValue(true);
+  g_non_call_exceptions = true;
+  for (Function &F : *M)
+    if (!F.isDeclaration())
+      F.addFnAttr(Attribute::NullPointerIsValid);
+
+  return true;
+}
+
 extern "C" LLVMBool
 LLVM_Optimize_Module(Module *M, TargetMachine *TM, int CodeOptLevel,
                      int SizeOptLevel, bool NeedLoopInfo, bool UnrollLoops,
@@ -1469,6 +1508,11 @@ LLVM_Optimize_Module(Module *M, TargetMachine *TM, int CodeOptLevel,
   FunctionAnalysisManager FAM;
   CGSCCAnalysisManager CGAM;
   ModuleAnalysisManager MAM;
+
+  if (g_non_call_exceptions)
+    PIC.registerShouldRunOptionalPassCallback([](StringRef Pass, Any) {
+      return Pass != ArgumentPromotionPass::name();
+    });
 
   PassBuilder PB(TM, PTO, PGOOpt, &PIC);
 

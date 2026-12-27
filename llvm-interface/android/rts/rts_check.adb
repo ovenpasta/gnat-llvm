@@ -42,31 +42,19 @@ procedure Rts_Check is
    pragma Volatile (Null_Ptr);
    --  Volatile, so that the compiler can't see that it is null
 
-   Never : Boolean := False;
-   pragma Volatile (Never);
-   --  Always False, but the compiler can't know it
-
    function Deref (P : Int_Access) return Integer;
    pragma No_Inline (Deref);
    --  P.all, without the access check: a null P makes a SIGSEGV, which
-   --  init.c or s-intman turn into Storage_Error. LLVM has no non-call
-   --  exceptions: as far as the code is concerned, only a call can raise.
-   --  So a handler around a faulting load in the same subprogram doesn't
-   --  run, and the handlers must be in Deref's callers, with Deref out of
-   --  line (No_Inline) and not known not to raise: at -O2, LLVM finds that
-   --  a function without calls can't raise (nounwind), and then a call to
-   --  it gets no handler either. Hence the raise on Never in Deref. This
-   --  holds for GNAT-LLVM on every target, not just Android.
+   --  init.c or s-intman turn into Storage_Error. A handler in the same
+   --  subprogram as the faulting load may not run, on any target, so the
+   --  handlers must be in Deref's callers, with Deref out of line
+   --  (No_Inline). See testsuite/signal-exceptions.
 
    function Deref (P : Int_Access) return Integer is
       pragma Suppress (Access_Check);
       Result : Integer;
       pragma Volatile (Result);
    begin
-      if Never then
-         raise Program_Error;
-      end if;
-
       Result := P.all;
       return Result;
    end Deref;

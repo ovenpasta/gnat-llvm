@@ -336,6 +336,18 @@ package body GNATLLVM.Wrapper is
       Set_Wasm_EH_C ((if Enabled then 1 else 0), (if Legacy then 1 else 0));
    end Set_Wasm_EH;
 
+   -----------------------------
+   -- Set_Non_Call_Exceptions --
+   -----------------------------
+
+   function Set_Non_Call_Exceptions (Module : Module_T) return Boolean is
+      function Set_Non_Call_Exceptions_C (Module : Module_T) return LLVM_Bool
+        with Import, Convention => C,
+             External_Name => "Set_Non_Call_Exceptions";
+   begin
+      return Set_Non_Call_Exceptions_C (Module) /= 0;
+   end Set_Non_Call_Exceptions;
+
    --------------------------
    -- Set_Wasm_Stack_Check --
    --------------------------

@@ -698,6 +698,11 @@ package GNATLLVM.Wrapper is
    --  raises, and terminate. Clause is the exception choice of Pad, for the
    --  catchpads for the latter. Leaves the builder in a terminated block.
 
+   function Set_Non_Call_Exceptions (Module : Module_T) return Boolean;
+   --  Make the optimizer allow for exceptions raised by a signal in Module,
+   --  whose functions must all have been generated. Return False if this
+   --  version of LLVM has no way to do so.
+
    procedure Set_Wasm_Stack_Check (Enabled : Boolean);
    --  Whether to add code to each function that raises Storage_Error if
    --  either of the two stacks of a WebAssembly program would overflow.

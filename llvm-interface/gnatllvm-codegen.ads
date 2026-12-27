@@ -149,6 +149,16 @@ package GNATLLVM.Codegen is
    No_Builtins             : Boolean       := False;
    --  Switch options for optimization
 
+   Non_Call_Exceptions     : Boolean       := False;
+   Non_Call_Exceptions_Set : Boolean       := False;
+   --  True if instructions other than calls may raise an exception, namely
+   --  through a signal that the runtime maps to one, and whether a switch
+   --  says so. If none does, Non_Call_Exceptions_Active has the default.
+
+   function Non_Call_Exceptions_Active return Boolean;
+   --  True if the optimizer must allow for exceptions raised by a signal.
+   --  Only valid once the front end has processed the switches.
+
    Enable_Fuzzer               : Boolean       := False;
    Enable_Address_Sanitizer    : Boolean       := False;
    Enable_HW_Address_Sanitizer : Boolean       := False;

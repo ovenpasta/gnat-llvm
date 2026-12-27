@@ -105,6 +105,10 @@ jobs:
             LLVM_RANLIB=/usr/lib/llvm-21/bin/llvm-ranlib \
             wasm-wasi-eh
 
+      - name: Test exceptions raised by a signal
+        if: inputs.target == 'native' && !inputs.debug
+        run: testsuite/signal-exceptions/run.sh
+
       - name: Run ACATS
         run: |
           args=(--target "${{ inputs.target }}")
