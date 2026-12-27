@@ -186,9 +186,6 @@ package body GNATLLVM.Aliasing is
      (Base_Type_For_Aliasing (TE1) = Base_Type_For_Aliasing (TE2)
         or else (Is_Tagged_Type (TE1) and then Is_Derived_Type (TE2)
            and then Is_Subtype_For_Aliasing (TE1, Full_Etype (TE2))));
-   --  Return True iff TE1 is TE2 or a subtype of it using the above
-   --  definition of base type or using a parent relationship among
-   --  tagged types.
 
    function Effective_Universal_Aliasing (TE : Type_Kind_Id) return Boolean;
    --  Return True iff TE or any base or component type for aliasing has

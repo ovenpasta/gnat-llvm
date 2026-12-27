@@ -19,6 +19,7 @@ with Einfo.Utils; use Einfo.Utils;
 with Errout;      use Errout;
 with Snames;      use Snames;
 
+with GNATLLVM.Aliasing;     use GNATLLVM.Aliasing;
 with GNATLLVM.Arrays;       use GNATLLVM.Arrays;
 with GNATLLVM.Compile;      use GNATLLVM.Compile;
 with GNATLLVM.Exprs;        use GNATLLVM.Exprs;
@@ -300,10 +301,11 @@ package body GNATLLVM.Conversions is
       Float_Truncate      : Boolean          := False;
       No_Truncation       : Boolean          := False) return GL_Value
    is
-      Result      : GL_Value                  := Emit (N, For_LHS => For_LHS);
+      Expr        : constant GL_Value         := Emit (N, For_LHS => For_LHS);
+      Result      : GL_Value                  := Expr;
       Prim_GT     : constant GL_Type          := Primitive_GL_Type (GT);
-      In_GT       : constant GL_Type          := Related_Type (Result);
-      R           : constant GL_Relationship  := Relationship (Result);
+      In_GT       : constant GL_Type          := Related_Type (Expr);
+      R           : constant GL_Relationship  := Relationship (Expr);
       GT_Uns      : constant Boolean          := Is_Unsigned_For_RM (GT);
       In_GT_Uns   : constant Boolean          := Is_Unsigned_For_RM (In_GT);
       Error_N     : constant Opt_N_Subexpr_Id :=
@@ -624,8 +626,34 @@ package body GNATLLVM.Conversions is
          Initialize_Alignment (Result);
       end if;
 
-      return Result;
+      --  If we still have a reference to the object being converted, it now
+      --  has the TBAA data of the new type, but the object is also accessed
+      --  as its own type. For elementary types, where even two subtypes of
+      --  the same type have TBAA types that don't alias, go back to the TBAA
+      --  data of the object. Otherwise, unless aliasing knows that the two
+      --  types are related, show that this reference aliases everything.
 
+      if Is_Reference (Result)
+        and then Full_Etype (Related_Type (Result)) = Full_Etype (GT)
+        and then Full_Etype (GT) /= Full_Etype (In_GT)
+      then
+         if Is_Elementary_Type (GT) and then Is_Elementary_Type (In_GT)
+           and then Relationship (Result) = R
+         then
+            Set_Aliases_All (Result, Aliases_All (Expr));
+            Set_TBAA_Type   (Result, TBAA_Type   (Expr));
+            Set_TBAA_Offset (Result, TBAA_Offset (Expr));
+         elsif Is_Elementary_Type (GT)
+           or else not (Is_Subtype_For_Aliasing (Full_Etype (GT),
+                                                 Full_Etype (In_GT))
+                          or else Is_Subtype_For_Aliasing (Full_Etype (In_GT),
+                                                           Full_Etype (GT)))
+         then
+            Set_Aliases_All (Result);
+         end if;
+      end if;
+
+      return Result;
    end Emit_Conversion;
 
    -------------

@@ -146,6 +146,12 @@ package GNATLLVM.Aliasing is
    --  it's data, we have no idea of its TBAA information, but if it's a
    --  reference we can initialize the TBAA data.
 
+   function Is_Subtype_For_Aliasing (TE1, TE2 : Type_Kind_Id) return Boolean;
+   --  Return True iff TE2 is TE1 or a subtype of it for aliasing purposes,
+   --  meaning that they have the same base type (looking through untagged
+   --  derived types with the same representation) or that TE1 is an
+   --  ancestor of TE2 among tagged types.
+
    procedure Initialize_TBAA_If_Changed (V : in out GL_Value; Old_V : GL_Value)
      with Pre => Present (V) and Present (Old_V);
    --  Like Initialize_TBAA, but only set the new TBAA data if V and Old_V
