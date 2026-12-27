@@ -539,6 +539,10 @@ package body GNATLLVM.Codegen is
       Normalized_Target_Triple :=
         new String'(Normalize_Target_Triple (Target_Triple.all));
 
+      if Index (Normalized_Target_Triple.all, "-android") /= 0 then
+         Direct_Access_External_Data := False;
+      end if;
+
       if Tagged_Pointers then
 
          --  The merge-functions pass currently can't handle architectures

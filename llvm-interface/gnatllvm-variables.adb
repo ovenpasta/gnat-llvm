@@ -1896,10 +1896,15 @@ package body GNATLLVM.Variables is
             --  only declared here (e.g. imported from libc) may live in
             --  another module under PIC/PIE, so it needs GOT access: only
             --  x86 copy relocations tolerate a direct reference, aarch64
-            --  rejects it at link time.
+            --  rejects it at link time. Where there are no copy relocations
+            --  at all (Android), this also holds for an Ada variable of
+            --  another unit, which may be in a shared library (libgnat).
 
             if not DSO_Preemptable
               and then (not Is_Imported (E)
+                          or else Reloc_Mode in Reloc_Static | Reloc_Default)
+              and then (Definition
+                          or else Direct_Access_External_Data
                           or else Reloc_Mode in Reloc_Static | Reloc_Default)
             then
                Set_DSO_Local (LLVM_Var);

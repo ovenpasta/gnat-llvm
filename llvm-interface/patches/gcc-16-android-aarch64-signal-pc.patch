@@ -1,0 +1,24 @@
+diff --git a/gcc/ada/init.c b/gcc/ada/init.c
+index 7aced7fe8..4b619f3c9 100644
+--- a/gcc/ada/init.c
++++ b/gcc/ada/init.c
+@@ -2868,6 +2868,19 @@ __gnat_adjust_context_for_raise (int signo ATTRIBUTE_UNUSED, void *ucontext)
+ 
+   /* ARM Bump has to be an even number because of odd/even architecture.  */
+   ((mcontext_t *) mcontext)->arm_pc += 2;
++#elif defined(__aarch64__)
++  /* The NDK's unwinder, LLVM's libunwind, steps through the signal frame
++     and finds the FDE of the interrupted frame, but only applies the CFA
++     rows that start strictly before the PC (codeOffset < pcoffset in its
++     DwarfParser.hpp), as fits a return address.  When the faulting
++     instruction is the first one after a CFA change (just after a leaf
++     function's "sub sp, sp, #16", say), its own row is ignored, the CFA is
++     wrong and the propagation goes astray.  Point PC inside the faulting
++     instruction instead, as for Darwin (see the __arm64__ case above).
++     That suits libgcc's unwinder as well: PC stays within the instruction
++     for its FDE lookup and for the personality routine's call-site
++     lookup.  */
++  ((ucontext_t *) ucontext)->uc_mcontext.pc++;
+ #endif
+ 
+   /* Other ports, based on dwarf2 unwinding, typically leverage

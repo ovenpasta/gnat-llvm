@@ -215,6 +215,11 @@ target_cpu=$(word 1,$(target_list))
 ifeq ($(words $(target_list)),2)
   target_vendor=
   target_os=$(word 2,$(target_list))
+else ifneq ($(findstring -linux-android,$(target)),)
+  # Android triples have no vendor, and Makefile.rtl wants the whole
+  # linux-android or linux-androideabi as the OS, as GCC's configure has it.
+  target_vendor=
+  target_os=$(patsubst $(target_cpu)-%,%,$(target))
 else
   target_vendor=$(word 2,$(target_list))
   target_os=$(word 3,$(target_list))
@@ -227,6 +232,9 @@ RTSLIB=$(RTS)/adalib
 RTSOBJ=$(RTS)/obj-static
 
 LIBEXEC_DIR := $(pwd)/libexec/gnat-llvm/$(llvm_target)
+
+RTS_TRIPLE=
+RTS_GPRFLAGS=
 
 ADAFLAGS=-gnatpg
 CFLAGS=-O2
@@ -313,19 +321,27 @@ gnatlib-bc:
 # The gprconfig knowledge base of FSF gprbuild (as used by Alire) only finds
 # the GNAT_LLVM native runtime at lib/rts-native, and otherwise falls back to
 # a native GNAT for the runtime build, so provide that location as a link.
+#
+# A cross runtime (see "android" below) sets RTS_TRIPLE, the triple to
+# compile it for, and RTS_GPRFLAGS, a --config for gprbuild; it gets no
+# lib/$(RTSBASE) link.
 quicklib: $(RTSDIR) $(LIBEXEC_DIR)
+ifeq ($(RTS_TRIPLE),)
 	ln -sfn gnat-llvm/$(llvm_target)/$(RTSBASE) $(pwd)/lib/$(RTSBASE)
+endif
 	PATH=$(pwd)/bin:$(clang_path):$$PATH \
-	$(GPRBUILD) -p --target=$(target) $(RTSSWITCH) -j$(PROCS) -P$(RTSDIR)/libada \
+	$(GPRBUILD) -p --target=$(target) $(RTS_GPRFLAGS) $(RTSSWITCH) -j$(PROCS) -P$(RTSDIR)/libada \
 	  -XCFLAGS="$(CFLAGS) -I$(LLVM_INCLUDE_DIR)" \
 	  -XEXTRALIBFLAGS="$(EXTRALIBFLAGS)" \
 	  -XLIBRARY_KIND=$(LIBRARY_KIND) -XLIBRARY_VERSION=$(LIBRARY_VERSION) \
 	  -cargs:c -Wno-implicit-function-declaration -margs
 	cd $(RTSLIB) && $(CHMOD) a-wx *.ali
+	$(MKDIR) $(RTSOBJ)
 	printf 'procedure Gnatllvm_Target_Info is begin null; end Gnatllvm_Target_Info;\n' \
 	  > $(RTSOBJ)/gnatllvm_target_info.adb
-	PATH=$(pwd)/bin:$(clang_path):$$PATH \
-	$(ADAC) -c -gnatet=$(RTS)/target.atp $(RTSOBJ)/gnatllvm_target_info.adb
+	cd $(RTSOBJ) && PATH=$(pwd)/bin:$(clang_path):$$PATH \
+	$(ADAC) -c $(if $(RTS_TRIPLE),--target=$(RTS_TRIPLE) --RTS=$(RTS)) \
+	  -gnatet=$(RTS)/target.atp gnatllvm_target_info.adb
 	$(RM) $(RTSOBJ)/gnatllvm_target_info.adb \
 	  $(RTSOBJ)/gnatllvm_target_info.ali $(RTSOBJ)/gnatllvm_target_info.o
 	echo "adainclude" > $(RTS)/ada_source_path
@@ -382,6 +398,120 @@ zfp: build
 
 zfp-opt: build-opt
 	$(MAKE) CFLAGS="$(CFLAGS)" EXTRALIBFLAGS="$(EXTRALIBFLAGS)" zfp-build
+
+# Android runtime (ANDROID.md, Phase 2): a full runtime, tasking included,
+# in lib/gnat-llvm/<arch>-linux-android(eabi)/rts-android, with static,
+# static-pic and shared libraries, built for API level ANDROID_API (the
+# minimum it supports; programs may link for a higher one). It is a cross
+# runtime made by quicklib, in a sub-make whose target variables describe
+# Android and never the host: the native runtime is untouched.
+#
+#   make android [ANDROID_ABI=arm64-v8a|armeabi-v7a] [ANDROID_API=29]
+#                [ANDROID_NDK=$HOME/android/ndk]
+#
+# Then, with bin/ on the PATH:
+#   gprbuild --config=<rts>/android.cgpr -Phello
+#   llvm-gnatmake --RTS=<rts> hello.adb -cargs --target=<triple> \
+#     -largs --target=<triple>
+# where <triple> is e.g. aarch64-linux-android29.
+
+ANDROID_NDK ?= $(HOME)/android/ndk
+ANDROID_API ?= 29
+ANDROID_ABI ?= arm64-v8a
+ANDROID_RTSBASE ?= rts-android
+ANDROID_CFLAGS ?= -O2 -g
+
+android_ndk_bin = $(firstword \
+  $(wildcard $(ANDROID_NDK)/toolchains/llvm/prebuilt/$(shell uname -s | tr A-Z a-z)-x86_64/bin) \
+  $(wildcard $(ANDROID_NDK)/toolchains/llvm/prebuilt/*/bin))
+
+ifeq ($(ANDROID_ABI),arm64-v8a)
+  android_target=aarch64-linux-android
+else ifeq ($(ANDROID_ABI),armeabi-v7a)
+  android_target=armv7a-linux-androideabi
+endif
+
+android_triple=$(android_target)$(ANDROID_API)
+android_rts=$(pwd)/lib/gnat-llvm/$(android_target)/$(ANDROID_RTSBASE)
+android_libexec=$(pwd)/libexec/gnat-llvm/$(android_target)
+android_stash=$(android_rts).tmp
+android_gprbuild=$(dir $(shell which gprbuild))
+android_cc=$(android_ndk_bin)/clang --target=$(android_triple)
+
+# The sub-make's target variables. The link helper is the NDK's clang
+# binary itself, not its <triple>-clang wrapper scripts, which run
+# "`dirname $0`/clang" and so don't work through a link; llvm-gcc passes it
+# the --target, and the clang finds its sysroot and libraries by its real
+# location, so the NDK's lib/ needn't be copied either. s-oscons needs
+# -fno-integrated-as: its template's inline asm is text for xoscons to
+# read, which clang's integrated assembler rejects even with -S. The ARM
+# sigtramp-android.c includes <sigtramp-android-asm.h>, from adainclude.
+android_vars = \
+  target=$(android_target) llvm_target=$(android_target) target_clang= \
+  RTSBASE=$(ANDROID_RTSBASE) RTS_TRIPLE=$(android_triple) \
+  RTS_GPRFLAGS=--config=$(android_stash)/android.cgpr \
+  CROSSGCC="$(android_cc) -fno-integrated-as" \
+  CFLAGS="$(ANDROID_CFLAGS)" \
+  EXTRALIBFLAGS="$(EXTRALIBFLAGS) -I$(android_rts)/adainclude"
+
+.PHONY: android android-rts
+
+android: build
+	$(MAKE) $(android_vars) android-rts
+
+android-rts:
+ifeq ($(android_target),)
+	$(error ANDROID_ABI=$(ANDROID_ABI): use arm64-v8a or armeabi-v7a)
+endif
+	@test -x "$(android_ndk_bin)/clang" || \
+	  { echo "no NDK clang in $(ANDROID_NDK) (set ANDROID_NDK)"; exit 1; }
+	@test -n "$(android_gprbuild)" && \
+	  test -x "$(android_gprbuild)../libexec/gprbuild/gprlib" || \
+	  { echo "no gprbuild (with its libexec/gprbuild/gprlib) on the PATH"; \
+	    exit 1; }
+	$(MKDIR) "$(android_libexec)/bin"
+	ln -sfn "$(android_ndk_bin)/clang" "$(android_libexec)/bin/llvm-helper"
+	ln -sfn "$(android_ndk_bin)/ld.lld" "$(android_libexec)/bin/ld.lld"
+	$(RMDIR) $(RTS) $(android_stash)
+	$(MKDIR) $(android_stash)
+	sed -e 's|@TARGET@|$(android_target)|g' \
+	    -e 's|@TRIPLE@|$(android_triple)|g' \
+	    -e 's|@RTS@|$(RTS)|g' \
+	    -e 's|@NDK_BIN@|$(android_ndk_bin)|g' \
+	    -e 's|@GNAT_LLVM_BIN@|$(pwd)/bin|g' \
+	    -e 's|@GPRLIB@|$(android_gprbuild)../libexec/gprbuild/gprlib|g' \
+	    -e 's|@GPRBIND@|$(android_gprbuild)../libexec/gprbuild/gprbind|g' \
+	    -e 's|@GNAT_VERSION@|$(LIB_VERSION)|g' \
+	    android/android.cgpr.in > $(android_stash)/android.cgpr
+	$(MAKE) quicklib LIBRARY_KIND=static-pic LN_S="cp -p"
+	# FSF gprbuild names the static-pic libraries lib<name>.a
+	for l in gnat gnarl; do \
+	  if [ -f $(RTSLIB)/lib$${l}_pic.a ]; then \
+	    $(MV) $(RTSLIB)/lib$${l}_pic.a $(android_stash) || exit 1; \
+	  else \
+	    $(MV) $(RTSLIB)/lib$$l.a $(android_stash)/lib$${l}_pic.a || exit 1; \
+	  fi; \
+	done
+	# The shared libraries are linked from the PIC ones, as GCC does it
+	# (gnatlib-shared-dual): libgna*-NN.so, with that soname, and libgna*.so
+	# links. gprbuild can't give the runtime projects a soname, and its
+	# gprlib would link libgnat.so with -lgnat-<Toolchain_Version>.
+	cd $(android_stash) && \
+	  $(android_cc) -shared -Wl,--no-undefined \
+	    -Wl,-soname,libgnat-$(LIB_VERSION).so -o libgnat-$(LIB_VERSION).so \
+	    -Wl,--whole-archive libgnat_pic.a -Wl,--no-whole-archive -lm -ldl && \
+	  $(android_cc) -shared -Wl,--no-undefined \
+	    -Wl,-soname,libgnarl-$(LIB_VERSION).so -o libgnarl-$(LIB_VERSION).so \
+	    -Wl,--whole-archive libgnarl_pic.a -Wl,--no-whole-archive \
+	    -L. -lgnat-$(LIB_VERSION) && \
+	  ln -sfn libgnat-$(LIB_VERSION).so libgnat.so && \
+	  ln -sfn libgnarl-$(LIB_VERSION).so libgnarl.so
+	$(RMDIR) $(RTS)
+	$(MAKE) quicklib LN_S="cp -p"
+	$(MV) $(android_stash)/* $(RTS)
+	$(MV) $(RTS)/lib*.a $(RTS)/lib*.so $(RTSLIB)
+	$(RMDIR) $(android_stash) $(RTSOBJ)
+	@echo "$(android_triple): runtime in $(RTS)"
 
 # Optionally include sub makefile
 

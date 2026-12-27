@@ -1,7 +1,11 @@
 # Android Target: Investigation and Plan
 
-Status: **Phase 1 done**, including the run on a device (December 2026);
-see "Phase 1 status" and "Test environment" below.
+Status: **Phase 2 done** for arm64-v8a, including the runs on a device
+(December 2026): `make android` builds a full runtime, and Ada programs
+using it, tasking and signal-raised exceptions included, run on a device.
+(As everywhere with GNAT-LLVM, an exception raised from a signal is only
+caught by a handler in a calling subprogram: see "Phase 2 status".) See
+"Phase 1 status", "Phase 2 status" and "Test environment" below.
 
 This document records what it takes to make GNAT-LLVM produce Ada code that
 runs on Android, what already exists, and a phased plan to get there. It also
@@ -18,9 +22,12 @@ commercial product) for comparison.
   GCC 16.1, the front end we build against, has it.
 - LLVM already handles the Android target (code generation, PIE, TLS
   defaults), and the NDK's clang supplies bionic, the unwinder and the linker.
-- What is missing is mostly **build glue in this repository**, an
-  on-device test loop, and the **app-integration story** (JNI or
-  NativeActivity, packaging into an APK). The TLS defaults (gap 6) are fixed.
+- What was missing was mostly **build glue in this repository** (done in
+  Phase 2, with two small runtime patches and one code generation fix) and
+  an on-device test loop (`android/smoke/run.sh`, `android/rts/run.sh`).
+  Still missing: the **app-integration story** (JNI or NativeActivity,
+  packaging into an APK), a testsuite runner for ACATS, and 32-bit ARM
+  exceptions. The TLS defaults (gap 6) are fixed.
 - No ready-made open-source Ada toolchain for Android exists today. The
   community efforts (GNATDroid/GNAT-AUX, the `ids1024/ada-android` Docker
   image, the `gcc_termux` GNAT packages) are all 5 or more years old. AdaCore
@@ -64,8 +71,9 @@ the wrong OS interface.
   `raise-gcc.c` and DWARF exception handling are proven on Linux.
 - The `$(LIBEXEC_DIR)` rule in `Makefile` already supports a
   target-specific clang: it symlinks `$(target)-clang` as `llvm-helper`, which
-  `llvm-gcc` then uses for linking. The NDK ships exactly such wrappers
-  (`aarch64-linux-android29-clang`).
+  `llvm-gcc` then uses for linking. The NDK ships such wrappers
+  (`aarch64-linux-android29-clang`). (Phase 2 found that neither part works
+  as is for a cross target; see "Phase 2 status".)
 - Separate runtimes with their own `target.atp`, selected with
   `--RTS=<root>` (see `SEPARATE-RUNTIMES.md`), already exist for wasm32. An
   Android runtime fits the same model.
@@ -108,6 +116,10 @@ the wrong OS interface.
 9. **App integration doesn't exist**: no examples, no project templates, and
    no logcat output. In an APK, stdout/stderr go nowhere, so `Text_IO` and
    the last-chance handler are invisible.
+
+Gaps 1 to 5 are closed by Phase 2; several turned out different from the
+above, and Phase 2 found more (signal-raised exceptions, copy relocations,
+the link helper): see "Phase 2 status".
 
 ## Plan
 
@@ -203,7 +215,7 @@ Code generation defaults for `aarch64-linux-android29`, compared with Clang
 | Emulated TLS | was never | API < 29 | **fixed** (gap 6) |
 | TLSDESC | was off (AArch64 uses it anyway) | on | **fixed**; no change to aarch64 code |
 | Frame pointer | none | `non-leaf` | left: same as GNAT-LLVM on `aarch64-linux-gnu`; Android unwinds with `.eh_frame`, so it only matters for frame-pointer profiling (`simpleperf --call-graph fp`) |
-| `uwtable` module flag | none | async (2) | left: same as on Linux, where the runtime and exceptions work; revisit in Phase 3 if signal-raised exceptions fail |
+| `uwtable` module flag | none | async (2) | left: same as on Linux, where the runtime and exceptions work. Signal-raised exceptions did fail at first, but for another reason (Phase 2 status); every function has an FDE |
 
 For `x86_64-linux-android29` the NDK clang passes CPU `x86-64` (as we do),
 the features `+sse4.2,+popcnt,+cx16` (now added), and the same
@@ -231,6 +243,235 @@ the table). For i686 Android, Clang's CPU is `i686` and ours stays
 
 **Done when:** `llvm-gnatmake --target=aarch64-linux-android29
 --RTS=<rts-android> hello.adb` gives a PIE executable that runs on a device.
+
+#### Phase 2 status
+
+Done for arm64-v8a. **The "done when" is met** on the OnePlus 7T (Android
+12, API 31), with one change: `llvm-gnatmake` has no `--target` switch
+(it says `invalid switch`), so the target goes after `-cargs` and `-largs`:
+
+    cd llvm-interface
+    export PATH=$HOME/.local/share/alire/toolchains/gnat_native_16.1.0_9f74f58a/bin:$HOME/.local/share/alire/toolchains/gprbuild_26.0.1_e3f27f25/bin:/usr/lib/llvm-21/bin:$PATH
+    make android            # ANDROID_ABI=arm64-v8a ANDROID_API=29 ANDROID_NDK=~/android/ndk
+
+    export PATH=$PWD/bin:$PATH
+    RTS=$PWD/lib/gnat-llvm/aarch64-linux-android/rts-android
+    llvm-gnatmake --RTS=$RTS hello.adb \
+      -cargs --target=aarch64-linux-android29 \
+      -largs --target=aarch64-linux-android29     # PIE
+    #  ... -largs --target=aarch64-linux-android29 -static   static
+    #  ... -R -bargs -shared -cargs ... -largs ...            shared runtime
+    gprbuild --config=$RTS/android.cgpr -Phello              # PIE
+
+`make android` runs `make build`, then a sub-make with the Android
+target variables (about 2.5 minutes here). That sub-make never runs
+`setup`, so the compiler's default triple stays the host's, and it only
+writes under `lib/gnat-llvm/<triple>/rts-android` and
+`libexec/gnat-llvm/<triple>`: `rts-native`, the wasm runtimes and the
+`lib/rts-native` link are unchanged (same SHA-256 over every file before
+and after). The result:
+
+    lib/gnat-llvm/aarch64-linux-android/rts-android/
+      target.atp  ada_source_path  ada_object_path
+      android.cgpr                gprbuild configuration (see below)
+      adainclude/                 1613 sources, copies
+      include/
+      adalib/  libgnat.a     libgnarl.a       static, for executables
+               libgnat_pic.a libgnarl_pic.a   -fPIC, for shared libraries
+               libgnat-16.so libgnarl-16.so   shared, with that soname
+               libgnat.so -> libgnat-16.so, libgnarl.so -> libgnarl-16.so
+    libexec/gnat-llvm/aarch64-linux-android/bin/
+      llvm-helper -> <NDK>/toolchains/llvm/prebuilt/linux-x86_64/bin/clang
+      ld.lld      -> <NDK>/.../bin/ld.lld
+
+**API level: not in the directory name.** The runtime is compiled for
+`ANDROID_API` (default 29), which is then the minimum API level of the
+programs using it: below 29 the TLS model changes (emulated TLS, gap 6), and
+the bionic headers hide what is newer than the API level. Programs compile
+and link for that level or any higher one (`--target=aarch64-linux-android31`
+works with the API 29 runtime, tested on the device). The triple directory
+is the API-less `aarch64-linux-android`, the name gprconfig's `targetset.xml`
+knows. A runtime for API 21 to 28 would be a separate one,
+`make android ANDROID_API=21 ANDROID_RTSBASE=rts-android21` (not built or
+tested).
+
+How the gaps turned out:
+
+1. **Cross build.** `target` and `llvm_target` were overridable already
+   (from the make command line, as CI does), but they must not reach
+   `setup`, whose `configure_default_target.sh` would make Android the
+   compiler's default triple: hence the sub-make. `CROSSGCC` (`OSCONS_CC`)
+   is the NDK `clang --target=<triple>` with `-fno-integrated-as`:
+   clang's integrated assembler rejects the `->CND:` text that
+   `s-oscons-tmplt.c` puts in inline asm for `xoscons`, even with `-S`.
+   The ARM `sigtramp-android.c` includes `<sigtramp-android-asm.h>`, so the
+   C files also get `-I` of `adainclude`.
+2. **`target_os`**: as planned. The Makefile now takes the OS of any
+   `*-linux-android*` triple whole (`linux-android`, `linux-androideabi`),
+   as GCC's configure does.
+3. **`target.atp`**: as planned, `quicklib` passes `--target` and `--RTS`
+   when `RTS_TRIPLE` is set. It also wrote `gnatllvm_target_info.o` and
+   `.ali` into `llvm-interface/` instead of `obj-static`, and failed when
+   `obj-static` didn't exist (static-pic builds): both fixed, the native
+   `target.atp` is unchanged.
+4. **Variants.** FSF gprbuild names the static-pic libraries `libgnat.a`,
+   not `libgnat_pic.a` as the `automated` rule expects, and it can't give
+   the runtime's shared libraries a soname (`libgnat.gpr` has no
+   `Library_Version`), while gprlib links each with `-lgnat-<version>`.
+   So the `android` rule builds static-pic with gprbuild, renames the
+   archives, and links `libgnat-16.so` and `libgnarl-16.so` from them
+   (`--whole-archive`, `-Wl,--no-undefined`), as GCC's
+   `gnatlib-shared-dual` does. The `automated` rule is untouched.
+5. **gprconfig**: as planned, it can't configure this: the `GNAT_LLVM`
+   compiler description has no `*-linux-android` prefix, and `llvm-gcc
+   -dumpmachine` gives the host. `make android` writes `android.cgpr` from
+   `android/android.cgpr.in` (Ada: `llvm-gcc --target --RTS`; C: NDK clang;
+   archiver: NDK `llvm-ar`/`llvm-ranlib`; link: `llvm-gcc --target`), used
+   both to build the runtime and for programs. As feared in "Risks",
+   gprbuild passes no `--RTS` with a `--config` (the native `libgnat.a`
+   got linked), so the configuration adds it to the compiler and binder
+   switches. It also maps the binder's `-static` (static GNAT runtime) to
+   nothing: passed on, it made a static executable.
+
+Found in Phase 2:
+
+- **The link helper.** `llvm-gcc` only looked for `llvm-helper` in
+  `libexec/gnat-llvm/<default triple>`, so a cross helper was never used.
+  It now looks in the directory of the `--target` (or `-target`) triple,
+  then of that triple without its trailing number (the API level), then of
+  the default triple (`gcc_wrapper.adb`). The helper is the NDK's `clang`
+  binary itself: the `<triple>-clang` wrappers are shell scripts running
+  `` `dirname $0`/clang ``, which fails through a link. `llvm-gcc` passes
+  the `--target`, and the clang finds its resource directory and sysroot
+  from its real path, so the `$(LIBEXEC_DIR)` rule's copy of the NDK's
+  `lib/` (826 MB) isn't needed.
+- **Signal-raised exceptions** (null dereference) went wrong on the device:
+  without tasking, `Storage_Error` was caught but the handler resumed in a
+  corrupted frame (`Put_Line` printed a stretch of `.rodata`); with
+  tasking, it went unhandled. The NDK's unwinder, LLVM's libunwind, steps
+  through the kernel's signal frame and finds the right FDE for the
+  interrupted frame (its lookup does handle signal frames), but it only
+  applies the CFA rows that start strictly before the PC (`codeOffset <
+  pcoffset` in `DwarfParser.hpp`), as fits a return address. When the
+  faulting load is the first instruction after a CFA change (a leaf
+  function's `sub sp, sp, #16`), its own row is ignored, so the CFA is off
+  by 16. `init.c` already bumps the PC for Darwin arm64, also an LLVM
+  libunwind platform. `patches/gcc-16-android-aarch64-signal-pc.patch` does
+  the same in the Android section of `__gnat_adjust_context_for_raise`,
+  which both the non-tasking (`init.c`) and the tasking
+  (`s-intman__android.adb`) handlers call. It suits libgcc's unwinder too
+  (the PC stays inside the faulting instruction, for the FDE and the
+  call-site lookups), so it is an upstream candidate. A reviewer confirmed
+  it on the device: undoing the bump at run time makes phase 2 of the
+  unwinding fail again.
+- **Signal-raised exceptions are only caught by a caller's handler.** LLVM
+  has no non-call exceptions here: for the code, only calls raise. So a
+  handler around a faulting load in the same subprogram doesn't run, and
+  at `-O2` a faulting function inlined into the subprogram with the handler
+  can leave the exception unhandled. Out of line is not enough either: at
+  `-O2` LLVM finds that a function without calls can't raise (`nounwind`),
+  and a call to it then gets no handler (the first `-O2` run of the tests
+  had every signal-raised exception unhandled for that reason). This is
+  GNAT-LLVM's behaviour on every target (reproduced natively on x86_64
+  too), not Android's. The tests keep their faulting function `Deref` out
+  of line with `pragma No_Inline`, give it a `raise` behind a volatile
+  `Never` flag so that it may raise, and handle the exception in its
+  callers (checked in the IR: every call to it is an `invoke`).
+- **Copy relocations.** The first executable using the shared runtime was
+  refused by bionic: `COPY relocations are not supported`. In PIE code,
+  GNAT-LLVM marks the Ada variables of other units `dso_local` (direct
+  access: `constraint_error`, `system__soft_links__*`, ...), which needs a
+  copy relocation when they are in a shared library. Clang never does
+  that: it uses the GOT for any PIC or PIE code, Android or not, and direct
+  access only with `-fno-pic`. `Direct_Access_External_Data`
+  (`gnatllvm-codegen`, only consulted for PIE) is now False for Android
+  triples, and such variables go through the GOT there. It stays True
+  elsewhere, which have copy relocations, so as not to change their code
+  (a general rule like Clang's would be cleaner, but changes every native
+  PIE object, and is left for a deliberate change with a testsuite run):
+  the objects of 7 units
+  (`a-textio`, `s-taprop`, `a-except`, `g-socket`, `a-calend`, `s-soflin`
+  and `rts_check`) are byte-identical before and after for
+  `x86_64-pc-linux-gnu`, `aarch64-linux-gnu` and `wasm32`, and only the
+  `aarch64-linux-android29` ones change.
+- **qemu-aarch64** (10.0) can't run signal-raised exceptions, with or
+  without tasking: the handler faults again and again while unwinding
+  (`qemu -strace` shows the same `SIGSEGV` repeated) and scudo runs out of
+  memory. Not investigated, since the device runs them; the qemu runs
+  leave the null dereferences out.
+- **Run path.** gnatlink gives an executable linked with the shared
+  runtime (`-bargs -shared`) a `RUNPATH` with this host's `adalib`; use
+  `llvm-gnatmake -R` to leave it out. gprbuild added one to every
+  executable (object and runtime directories), so `android.cgpr` has no
+  `Run_Path_Option`. On the device, the libraries are found through
+  `LD_LIBRARY_PATH` or, in an APK, the app's library directory; packaging
+  is a Phase 5 item. That link also warns `argument unused during
+  compilation: '-shared-libgcc'` (harmless).
+- **`long double`**: `target.atp` has `Long_Double_Size 64` for
+  `aarch64-linux-android29`, while C's `long double` is 128-bit IEEE there.
+  GNAT-LLVM gives the same for `aarch64-linux-gnu` and
+  `x86_64-linux-android29`; it only matters for `Interfaces.C.long_double`
+  and C interfaces using `long double`. Left as is.
+- **armeabi-v7a** (the stretch goal): `make android ANDROID_ABI=armeabi-v7a`
+  builds the whole runtime (`lib/gnat-llvm/armv7a-linux-androideabi/`)
+  once `patches/gcc-16-arm-clang-unwind-h.patch` stops `tracebak.c` from
+  redefining `_URC_NORMAL_STOP`, which Clang's `unwind.h` has. On the
+  device, `hello` (PIE, static, gprbuild) and the unhandled-exception run
+  work, but **a handled exception isn't found**: an explicit `raise` in a
+  block with a handler ends in the last-chance handler, and `rts_check`
+  crashes (status 139) or hangs (shared runtime). The objects have
+  `.ARM.exidx`/`.ARM.extab` with `__gnat_personality_v0`, so the problem
+  is in the ARM EHABI personality (`raise-gcc.c` built by Clang, against
+  the NDK's libunwind) or in what it is given; that needs a debugger on
+  the device, so it is left for Phase 5, where armeabi-v7a is anyway.
+
+Verified with `android/rts/run.sh` (see "Test environment"), device
+attached, at `-O2` (the default) and `-O0` (`ADAFLAGS=-O0`), and with API
+29 and API 31 (`ANDROID_API=31`): 25 passed, 0 failed, 2 skipped (the qemu
+`segv` and `segv_notask` runs) each time. The checks:
+
+| Executable | qemu-aarch64 | Device |
+|------------|--------------|--------|
+| `hello_pie` (gnatmake) | - | PASS |
+| `hello_static` (gnatmake) | PASS | PASS |
+| `hello_gpr` (gprbuild, PIE) | - | PASS |
+| `rts_check_pie` | - | PASS: checks, unhandled, segv |
+| `rts_check_static` | PASS: checks (`nosignal`), unhandled | PASS: checks, unhandled, segv |
+| `rts_check_shared` (`libgnat-16.so`) | - | PASS: checks, unhandled, segv |
+| `segv_notask_pie`, `_static` (no tasking) | - | PASS |
+
+plus an ELF check of each: PIE with `/system/bin/linker64`, or static,
+16 KB `LOAD` alignment, no `RUNPATH`, and for `rts_check_shared`,
+`NEEDED` `libgnat-16.so` and `libgnarl-16.so`. `rts_check`
+(`android/rts/rts_check.adb`) prints, on the device:
+
+    ok:   handled explicit Constraint_Error (explicit raise)
+    ok:   index check raises Constraint_Error (rts_check.adb:98 index check failed)
+    ok:   re-raise through 6 frames (depth 6)
+    ok:   null dereference raises Storage_Error (signal) (s-intman.adb:120 explicit raise)
+    ok:   rendezvous with 3 tasks
+    ok:   protected object updated by 3 tasks (total 3000)
+    ok:   Constraint_Error raised and handled in each task
+    ok:   null dereference in each task raises Storage_Error
+    ok:   delay 0.2 and Ada.Calendar.Clock (elapsed 0.200303000)
+    ok:   Ada.Calendar.Clock is a plausible date (2026-12-27 10:33:37 UTC)
+    rts check: PASS (10 checks)
+
+and `segv_notask` (`init.c`'s handler, on its alternate signal stack):
+
+    dereferencing null
+    caught Storage_Error: stack overflow or erroneous memory access
+    done
+
+and `rts_check unhandled` and `rts_check segv` exit with status 1 after
+
+    raised PROGRAM_ERROR : unhandled on purpose
+    raised STORAGE_ERROR : s-intman.adb:120 explicit raise
+
+(the tasking runtime's handler, `s-intman__android.adb`, raises without a
+message). `android/smoke/run.sh aarch64 armv7a` still passes (host and
+device), and a native `hello` and `rts_check` still build and run with
+`rts-native`.
 
 ### Phase 3: Validation on device (M)
 
@@ -288,7 +529,8 @@ unhandled Ada exception shows up in `adb logcat`.
   with KVM, while arm64 images on x86 hosts are slow or unsupported.
 - **armeabi-v7a**: already in `Makefile.rtl` with ARM EHABI. GNAT-LLVM's
   EHABI path is untested, so treat it as lower priority (Play doesn't require
-  32-bit).
+  32-bit). Phase 2 status: the runtime builds and simple programs run, but
+  handled exceptions don't work yet.
 - CI workflow: build the runtimes, run the Phase 3 smoke tests and ACATS in
   the emulator.
 - Release: ship `rts-android` runtimes in the release tarball and the Alire
@@ -390,6 +632,33 @@ Notes:
   `armv7a-linux-androideabi29` and `…21`; x86_64 is reported SKIPPED
   there.
 
+The full runtime (Phase 2) has its own test, which needs `make android`
+first:
+
+    llvm-interface/android/rts/run.sh                   # qemu only
+    ADB="/mnt/c/Android/platform-tools/adb.exe -s SERIAL" \
+      llvm-interface/android/rts/run.sh
+    ANDROID_API=31 ADB=... llvm-interface/android/rts/run.sh
+    ANDROID_ABI=armeabi-v7a ADB=... llvm-interface/android/rts/run.sh
+
+It builds `hello.adb`, `rts_check.adb` and `segv_notask.adb` (all in
+`android/rts/`) with `llvm-gnatmake -O2` as PIE and static executables,
+`rts_check` also with the shared runtime, and `hello` with gprbuild and
+`android.cgpr`; checks their ELF headers (PIE or static, `LOAD`
+alignment, no run path, and `libgnat-16.so`/`libgnarl-16.so` needed by
+the shared one); runs the static ones under qemu, and with `ADB` set, all
+of them on the device (with the shared libraries pushed next to them and
+`LD_LIBRARY_PATH`). `rts_check` runs three times: its checks, then
+`unhandled` and `segv`, which must exit with status 1 and the last-chance
+handler's message. Its signals go to the tasking runtime's handler
+(`s-intman`), so `segv_notask`, without tasks, checks `init.c`'s handler
+and its alternate signal stack: a null dereference caught in the caller,
+then `done`. Under qemu `rts_check` runs as `rts_check nosignal`, without
+the null dereferences, and the `segv` and `segv_notask` runs are SKIPPED.
+With `ADB` set but no device answering, the run FAILs. Output, options and
+exit status otherwise work as for the smoke test. It takes about 20
+seconds.
+
 ## Risks and things to verify
 
 - **The upstream Android runtime is maintained against GCC-built GNAT
@@ -398,13 +667,26 @@ Notes:
 - **TLS layout on arm64 bionic**: PT_TLS alignment requirements and
   emulated vs ELF TLS. Mitigated by API 29+ and the Phase 1 wrapper change;
   the NDK-linked smoke executables have a 64-byte aligned `PT_TLS`.
-- **Signal-to-exception path**: depends on the CFI in
-  `sigtramp-android-asm.h` being read correctly by the NDK's libunwind.
+- **Signal-to-exception path**: on aarch64 it relies on the unwinder
+  stepping through the kernel's signal frame, and needed a PC adjustment for
+  LLVM's libunwind (Phase 2 status). On 32-bit ARM it depends on the CFI in
+  `sigtramp-android-asm.h` being read correctly by the NDK's libunwind
+  (untested: ARM exceptions don't work yet at all).
 - **Link-time runtime libraries** (`libclang_rt.builtins`, `libunwind.a`)
   live in the NDK clang's resource directory; linking with system clang 21
   instead of the NDK clang would need explicit paths. Use the NDK clang.
 - **gprconfig quirks** (`--config` not passing the runtime adalib to the
-  binder, see `BUILD-WASM.md`) may affect cross builds the same way.
+  binder, see `BUILD-WASM.md`): confirmed, and worked around in
+  `android.cgpr` (Phase 2 status).
+- **GNAT-LLVM's use of copy relocations** in PIE code: fixed for Android
+  only (Phase 2 status). Clang doesn't use them in any PIC or PIE code;
+  doing the same everywhere would change native code.
+- **TLS of another unit in PIE** (found in review, not changed): on Linux
+  PIE, an external thread-local variable of another unit gets
+  `external dso_local thread_local`, so local-exec TLS, which Clang never
+  does for a declaration. It would break if the variable were in a shared
+  library. Pre-existing and not Android-specific; to look at with the
+  copy-relocation rule above.
 
 ## Alternatives considered
 
@@ -429,8 +711,10 @@ guide supplement. Both are in the Assurance/Enterprise editions only.
 ## Open questions
 
 - Is API 29 an acceptable minimum, or is emulated TLS (API 21+) needed?
-- Should the API level be part of the runtime directory name, or be a
-  link-time-only choice?
+- Settled in Phase 2: the API level is not part of the runtime directory
+  name. The runtime is built for a minimum API level (29), and programs
+  pick theirs, that one or higher, at compile and link time.
+- Should `make android` also build an API 21 runtime (emulated TLS)?
 - Upstream the x86_64 Android `Makefile.rtl` section to GCC, or carry it
   locally?
 - Should `Ada.Text_IO` standard output go to logcat by default in a separate

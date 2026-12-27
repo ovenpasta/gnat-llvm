@@ -42,10 +42,16 @@ To build GNAT LLVM from sources, follow these steps:
       git -C llvm-interface/gcc apply ../patches/gcc-16-allow-reraise-no-propagation.patch
       git -C llvm-interface/gcc apply ../patches/gcc-16-wasm-eh-raise-gcc.patch
       git -C llvm-interface/gcc apply ../patches/gcc-16-configurable-rts-library-finalization.patch
+      git -C llvm-interface/gcc apply ../patches/gcc-16-android-aarch64-signal-pc.patch
+      git -C llvm-interface/gcc apply ../patches/gcc-16-arm-clang-unwind-h.patch
 
   The first is a `Repinfo` accessor patch needed by GNAT-LLVM generally; the
-  next two enable the WebAssembly exception-handling runtimes, and the last
-  makes the binder finalize library-level objects on them.
+  next two enable the WebAssembly exception-handling runtimes, and the
+  fourth makes the binder finalize library-level objects on them. The last
+  two are for the Android runtimes (see `llvm-interface/ANDROID.md`): one
+  makes exceptions raised from signals (such as a null dereference) work on
+  aarch64 Android, the other lets Clang compile `tracebak.c` for ARM EHABI
+  targets.
 
   then under non Windows systems:
 

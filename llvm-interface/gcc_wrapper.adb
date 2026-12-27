@@ -112,8 +112,12 @@ procedure GCC_Wrapper is
    --  The returned directory always ends up with a directory separator.
 
    function Locate_Exec_In_Libexec (Exec : String) return String_Access;
-   --  Locate Exec in <prefix>/libexec/gnat-llvm/<arch>/bin. The function
-   --  allocates memory that needs to be freed by the caller.
+   --  Locate Exec in <prefix>/libexec/gnat-llvm/<arch>/bin. <arch> is the
+   --  target given with --target= or -target, if any, then that target
+   --  without a trailing version number (so that every API level of e.g.
+   --  aarch64-linux-android29 shares the aarch64-linux-android helper), and
+   --  finally the default target triple. The function allocates memory that
+   --  needs to be freed by the caller.
 
    ---------------------
    -- Argument_Exists --
@@ -350,16 +354,69 @@ procedure GCC_Wrapper is
    -----------------
 
    function Locate_Exec_In_Libexec (Exec : String) return String_Access is
-      Suffix  : String_Access    := Get_Target_Executable_Suffix;
-      Result  : constant String  :=
-        Executable_Location & "libexec/gnat-llvm/" &
-        Default_Target_Triple & "/bin/" & Exec;
-      Is_Exec : constant Boolean :=
-        Is_Executable_File (Result & Suffix.all);
+
+      function Target_Switch return String;
+      --  The last target given on the command line, "" if none
+
+      function Locate (Triple : String) return String_Access;
+      --  Exec in the directory of Triple, null if not there
+
+      -------------------
+      -- Target_Switch --
+      -------------------
+
+      function Target_Switch return String is
+      begin
+         for J in reverse 1 .. Arg_Count loop
+            if Starts_With (Args (J).all, "--target=") then
+               return Args (J) (Args (J)'First + 9 .. Args (J)'Last);
+            elsif Args (J).all = "-target" and then J < Arg_Count then
+               return Args (J + 1).all;
+            end if;
+         end loop;
+
+         return "";
+      end Target_Switch;
+
+      ------------
+      -- Locate --
+      ------------
+
+      function Locate (Triple : String) return String_Access is
+         Suffix  : String_Access    := Get_Target_Executable_Suffix;
+         Result  : constant String  :=
+           Executable_Location & "libexec/gnat-llvm/" & Triple & "/bin/" &
+           Exec;
+         Is_Exec : constant Boolean :=
+           Is_Executable_File (Result & Suffix.all);
+
+      begin
+         Free (Suffix);
+         return (if Is_Exec then new String'(Result) else null);
+      end Locate;
+
+      Target : constant String := Target_Switch;
+      Last   : Natural         := Target'Last;
+      Result : String_Access;
 
    begin
-      Free (Suffix);
-      return (if Is_Exec then new String'(Result) else null);
+      if Target /= "" then
+         Result := Locate (Target);
+
+         if Result = null then
+            while Last >= Target'First and then Target (Last) in '0' .. '9'
+            loop
+               Last := Last - 1;
+            end loop;
+
+            if Last in Target'First .. Target'Last - 1 then
+               Result := Locate (Target (Target'First .. Last));
+            end if;
+         end if;
+      end if;
+
+      return (if Result = null then Locate (Default_Target_Triple)
+              else Result);
    end Locate_Exec_In_Libexec;
 
 begin

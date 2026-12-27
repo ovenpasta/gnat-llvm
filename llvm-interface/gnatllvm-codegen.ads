@@ -89,6 +89,18 @@ package GNATLLVM.Codegen is
    --  a complex set of machine-dependent criterial, but the need for
    --  this is rare enough that we'll just provide a switch instead.
 
+   Direct_Access_External_Data : Boolean := True;
+   --  Whether PIE code may access a variable that is only declared in this
+   --  unit (one of another Ada unit, say) directly, rather than through the
+   --  GOT. Only consulted for PIE: position-dependent code always accesses
+   --  it directly, and with -fpic/-fPIC nothing external is dso_local. If
+   --  the variable is in a shared library, direct access needs a copy
+   --  relocation, which bionic doesn't support, so this is False for
+   --  Android. Clang has no Android rule: it uses the GOT for any PIC or
+   --  PIE code, and direct access only with -fno-pic. We keep direct access
+   --  elsewhere, so as not to change the code for glibc and other targets,
+   --  which have copy relocations.
+
    Optimize_IR     : Boolean := True;
    --  True if we should optimize IR before writing it out when optimization
    --  is enabled.

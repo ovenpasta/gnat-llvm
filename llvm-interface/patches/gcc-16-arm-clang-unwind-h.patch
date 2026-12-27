@@ -1,0 +1,18 @@
+diff --git a/gcc/ada/tracebak.c b/gcc/ada/tracebak.c
+index baa75bbca..20ac5e2e9 100644
+--- a/gcc/ada/tracebak.c
++++ b/gcc/ada/tracebak.c
+@@ -603,10 +603,11 @@ is_return_from(void *symbol_addr, void *ret_addr)
+    The condition is expressed the way above because we cannot reliably rely on
+    any other macro from the base compiler when compiling stage1.  */
+ 
+-#ifdef USING_ARM_UNWINDING
++#if defined (USING_ARM_UNWINDING) && !defined (__clang__)
+ /* This value is not part of the enumerated reason codes defined in unwind.h
+    for ARM style unwinding, but is used in the included "C" code, so we
+-   define it to a reasonable value to avoid a compilation error.  */
++   define it to a reasonable value to avoid a compilation error.  Clang's
++   unwind.h has it.  */
+ #define _URC_NORMAL_STOP 0
+ #endif
+ 
