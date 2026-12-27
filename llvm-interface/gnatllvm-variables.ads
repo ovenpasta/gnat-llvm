@@ -23,17 +23,23 @@ package GNATLLVM.Variables is
    type Global_Dup_Id       is new Nat;
    type Global_Dup_Value_Id is new Nat;
 
-   Empty_Interfaces_Name_Id  : constant Interface_Names_Id  := 0;
-   Empty_Global_Dup_Id       : constant Global_Dup_Id       := 0;
-   Empty_Global_Dup_Value_Id : constant Global_Dup_Value_Id := 0;
+   No_Interface_Names_Id  : constant Interface_Names_Id  := 0;
+   No_Global_Dup_Id       : constant Global_Dup_Id       := 0;
+   No_Global_Dup_Value_Id : constant Global_Dup_Value_Id := 0;
 
-   function Present (Idx : Interface_Names_Id)  return Boolean is (Idx /= 0);
-   function Present (Idx : Global_Dup_Id)       return Boolean is (Idx /= 0);
-   function Present (Idx : Global_Dup_Value_Id) return Boolean is (Idx /= 0);
+   function Present (Idx : Interface_Names_Id)  return Boolean is
+     (Idx /= No_Interface_Names_Id);
+   function Present (Idx : Global_Dup_Id)       return Boolean is
+     (Idx /= No_Global_Dup_Id);
+   function Present (Idx : Global_Dup_Value_Id) return Boolean is
+     (Idx /= No_Global_Dup_Value_Id);
 
-   function No (Idx : Interface_Names_Id)       return Boolean is (Idx = 0);
-   function No (Idx : Global_Dup_Id)            return Boolean is (Idx = 0);
-   function No (Idx : Global_Dup_Value_Id)      return Boolean is (Idx = 0);
+   function No (Idx : Interface_Names_Id)       return Boolean is
+     (Idx = No_Interface_Names_Id);
+   function No (Idx : Global_Dup_Id)            return Boolean is
+     (Idx = No_Global_Dup_Id);
+   function No (Idx : Global_Dup_Value_Id)      return Boolean is
+     (Idx = No_Global_Dup_Value_Id);
 
    Detected_Duplicates : Boolean := False;
 
@@ -98,11 +104,11 @@ package GNATLLVM.Variables is
       Elts   : GL_Value := No_GL_Value)
      with Pre => Present (Alloca) and then Present (T);
 
-   function Is_Static_Address
+   function Is_Static_Or_Address
      (N : N_Subexpr_Id; Not_Symbolic : Boolean := False) return Boolean;
-   --  Return True if N represents an address that can computed statically.
-   --  If Not_Symbolic is True, only return if this address is a constant
-   --  integer (rare).
+   --  Return True if N represents a constant or an address that can be
+   --  computed statically.  If Not_Symbolic is True, only return if N is a
+   --  constant.
 
    function Static_Address (N : N_Subexpr_Id) return GL_Value;
    --  Return the LLVM representation of the address represented by N, or

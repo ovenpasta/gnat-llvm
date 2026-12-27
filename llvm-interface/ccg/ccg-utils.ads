@@ -16,7 +16,6 @@
 ------------------------------------------------------------------------------
 
 with Ada.Unchecked_Conversion;
-with Ada.Containers; use Ada.Containers;
 
 with Interfaces.C; use Interfaces.C;
 
@@ -24,9 +23,9 @@ with System; use System;
 with System.Storage_Elements; use System.Storage_Elements;
 
 with Atree; use Atree;
+with Namet; use Namet;
 
-with LLVM.Core;   use LLVM.Core;
-with LLVM.Target; use LLVM.Target;
+with LLVM.Core; use LLVM.Core;
 
 with GNATLLVM.Types;   use GNATLLVM.Types;
 with GNATLLVM.Wrapper; use GNATLLVM.Wrapper;
@@ -38,57 +37,9 @@ with CCG.Target;      use CCG.Target;
 
 package CCG.Utils is
 
-   --  When creating LLVM structs, we record what each field in the
-   --  struct is for. We first say what each field is for and then
-   --  say what struct it was for. We specify the type so that we can
-   --  link those two. Doing it in the opposite order would make things
-   --  simpler for us, but complicate the record creation process.
-
-   procedure Set_Field_C_Info
-     (UID         : Unique_Id;
-      Idx         : Nat;
-      Name        : Name_Id   := No_Name;
-      Entity      : Entity_Id := Empty;
-      Is_Padding  : Boolean   := False;
-      Is_Bitfield : Boolean   := False);
-   --  Say what field Idx in the struct temporarily denoted by UID is used for
-
-   procedure Set_Struct (UID : Unique_Id; T : Type_T)
-     with Pre => Present (T);
-   --  Indicate that the previous calls to Set_Field_C_Info for UID
-   --  were for LLVM type T.
-
-   function Get_Field_Name (T : Type_T; Idx : Nat) return Str
-     with Pre => Is_Struct_Type (T), Post => Present (Get_Field_Name'Result);
-   --  Return a name to use for field Idx of LLVM struct T
-
-   function Get_Field_Entity (T : Type_T; Idx : Nat) return Entity_Id
-     with Pre => Present (T);
-   --  Return the entity corresponding to for field Idx of LLVM type T
-
-   function Is_Field_Padding (T : Type_T; Idx : Nat) return Boolean
-     with Pre => Present (T);
-   --  Indicate whether field Idx of LLVM type T is added for padding
-
-   --  We do similarly for the parameters of a function
-
-   procedure Set_Parameter (UID : Unique_Id; Idx : Nat; Entity : Entity_Id)
-     with Pre => Present (Entity);
-   --  Give the entity corresponding to parameter Idx of the function that
-   --  will be denoted by UID
-
-   procedure Set_Function (UID : Unique_Id; V : Value_T)
-     with Pre => Present (V);
-   --  Indicate that the previous calls to Set_Parameter_Info for UID
-   --  were for LLVM value V.
-
-   procedure Delete_Function_Info (V : Value_T)
-     with Pre => Is_A_Function (V);
-   --  Delete any mention in our tables of V
-
-   function Get_Parameter_Entity (V : Value_T; Idx : Nat) return Entity_Id
-     with Pre  => Present (V);
-   --  Return the entity corresponding to for parameter Idx of LLVM value V
+   function Field_Name (MD : MD_Type; Idx : Nat) return Str
+     with Pre => Is_Struct (MD), Post => Present (Field_Name'Result);
+   --  Return a name to use for field Idx of struct MD
 
    function Needs_Nest (V : Value_T) return Boolean is
      (Get_Needs_Nest (V)
@@ -116,10 +67,6 @@ package CCG.Utils is
    --  present, we take the address of the operand and deference it if 'D'
    --  is present. If 'T' is present, we output the type of that operand.
    --  If 'P' is present, we use the value of the Phi temporary.
-
-   function Is_Ref_To_Volatile (V : Value_T) return Boolean
-     with Pre => Present (V);
-   --  True if V represents a value that we can determine to be volatile
 
    function Num_Uses (V : Value_T) return Nat
      with Pre => Present (V);
@@ -217,10 +164,6 @@ package CCG.Utils is
      (+Get_Name_String (Element_Name (MD, Idx)))
      with Pre => Is_Struct (MD), Post => Present (Element_Str'Result);
 
-   function GNAT_Type (V : Value_T) return Opt_Type_Kind_Id
-     with Pre => Present (V), Inline;
-   --  Get the GNAT type of V, if known
-
    function Is_Unsigned (V : Value_T) return Boolean
      with Pre => Present (V), Inline;
    --  True if V is known from sources to be unsigned
@@ -228,10 +171,6 @@ package CCG.Utils is
    function Is_Unsigned_Pointer (V : Value_T) return Boolean
      with Pre => Present (V), Inline;
    --  True if V is known from sources to be a pointer to unsigned
-
-   function Is_Access_Subprogram (V : Value_T) return Boolean
-     with Pre => Present (V), Inline;
-   --  True if V is known from sources to be an access to a subprogram
 
    function Is_Variable
      (V : Value_T; Need_From_Source : Boolean := True) return Boolean
@@ -300,18 +239,18 @@ package CCG.Utils is
                                                   System.Address);
    function UC_S  is new Ada.Unchecked_Conversion (Str, System.Address);
 
-   function Hash (V : Value_T)       return Hash_Type is
-     (Hash_Type'Mod (To_Integer (UC_V (V)) / (V'Size / 8)));
-   function Hash (T : Type_T)        return Hash_Type is
-     (Hash_Type'Mod (To_Integer (UC_T (T)) / (T'Size / 8)))
+   function Hash (V : Value_T)       return Header_Num is
+     (Header_Num ((To_Integer (UC_V (V)) / (V'Size / 8)) mod Header_Max));
+   function Hash (T : Type_T)        return Header_Num is
+     (Header_Num ((To_Integer (UC_T (T)) / (T'Size / 8)) mod Header_Max))
      with Pre => Present (T);
-   function Hash (B : Basic_Block_T) return Hash_Type is
-     (Hash_Type'Mod (To_Integer (UC_B (B)) / (B'Size / 8)))
+   function Hash (B : Basic_Block_T) return Header_Num is
+     (Header_Num ((To_Integer (UC_B (B)) / (B'Size / 8)) mod Header_Max))
      with Pre => Present (B);
-   function Hash (S : Str) return Hash_Type is
-     (Hash_Type'Mod (To_Integer (UC_S (S)) / (S'Size / 8)));
-   function Hash (MD : MD_Type)        return Hash_Type is
-     (Hash_Type'Mod (MD))
+   function Hash (S : Str) return Header_Num is
+     (Header_Num ((To_Integer (UC_S (S)) / (S'Size / 8)) mod Header_Max));
+   function Hash (MD : MD_Type)      return Header_Num is
+     (Header_Num (Integer (MD) mod Header_Max))
      with Pre => Present (MD);
    --  Hash functions for LLVM values, types, basic blocks, and Strs
 
@@ -320,37 +259,33 @@ package CCG.Utils is
    --  that do not involve a Value_T, so we don't want to use Ada.Strings.Hash
    --  but instead accumulate the hash value piece by piece.
 
-   procedure Update_Hash (H : in out Hash_Type; Key : Hash_Type) with Inline;
+   procedure Update_Hash (H : in out Header_Num; Key : Integer) with Inline;
    --  Update H by including the value of Key
 
-   procedure Update_Hash (H : in out Hash_Type; S : String)      with Inline;
+   procedure Update_Hash (H : in out Header_Num; S : String)      with Inline;
    --  Update H taking into account the characters in S
 
-   procedure Update_Hash (H : in out Hash_Type; B : Boolean)      with Inline;
+   procedure Update_Hash (H : in out Header_Num; B : Boolean)      with Inline;
    --  Update H taking into account the value of B
 
-   procedure Update_Hash (H : in out Hash_Type; V : Value_T)
+   procedure Update_Hash (H : in out Header_Num; V : Value_T)
      with Pre => Present (V), Inline;
    --  Update H taking into account the value V
 
-   procedure Update_Hash (H : in out Hash_Type; MD : MD_Type)
+   procedure Update_Hash (H : in out Header_Num; MD : MD_Type)
      with Pre => Present (MD), Inline;
    --  Update H taking into account the type MD
 
-   procedure Update_Hash (H : in out Hash_Type; B : Basic_Block_T)
+   procedure Update_Hash (H : in out Header_Num; B : Basic_Block_T)
      with Pre => Present (B), Inline;
    --  Update H taking into account the basic block B
 
-   procedure Update_Hash (H : in out Hash_Type; S : Str)
+   procedure Update_Hash (H : in out Header_Num; S : Str)
      with Inline;
    --  Update H taking into account the Str S
 
-   function Get_Scalar_Bit_Size (T : Type_T) return Nat is
-     (Nat (Size_Of_Type_In_Bits (Module_Data_Layout, T)))
-     with Pre => Present (T);
-
-   function Get_Scalar_Bit_Size (V : Value_T) return Nat is
-     (Get_Scalar_Bit_Size (Type_Of (V)))
+   function Get_Scalar_Size (V : Value_T) return Nat is
+     (Get_Scalar_Size (Type_Of (V)))
      with Pre => Present (V);
 
    function Int_Ty (Num_Bits : ULL) return Type_T is

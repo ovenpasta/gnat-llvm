@@ -46,6 +46,8 @@ package GNATLLVM.GLType is
 
    procedure Discard (GT : GL_Type) is null;
 
+   procedure Elaborate (GT : GL_Type) with Inline;
+
    function New_GT (TE : Void_Or_Type_Kind_Id) return GL_Type
      with Post => Present (New_GT'Result);
    --  Create a new GL_Type with None kind for type TE
@@ -63,15 +65,16 @@ package GNATLLVM.GLType is
      with Predicate => Is_Array_Or_Packed_Array_Type (Array_Or_PAT_GL_Type);
 
    function Make_GT_Alternative
-     (GT            : GL_Type;
-      E             : Entity_Id;
-      Size          : Uint    := No_Uint;
-      Align         : Uint    := No_Uint;
-      For_Type      : Boolean := False;
-      For_Component : Boolean := False;
-      Max_Size      : Boolean := False;
-      Is_Biased     : Boolean := False;
-      Align_For_Msg : Uint    := No_Uint) return GL_Type
+     (GT             : GL_Type;
+      E              : Entity_Id := Empty;
+      Size           : Uint      := No_Uint;
+      Align          : Uint      := No_Uint;
+      For_Type       : Boolean   := False;
+      For_Component  : Boolean   := False;
+      Max_Size       : Boolean   := False;
+      Is_Biased      : Boolean   := False;
+      Align_For_Msg  : Uint      := No_Uint;
+      Check_Overflow : Boolean   := False) return GL_Type
      with Pre  => Present (GT),
           Post => Full_Etype (Make_GT_Alternative'Result) = Full_Etype (GT);
    --  Return a GL_Type (creating one if necessary) with the specified
@@ -83,7 +86,10 @@ package GNATLLVM.GLType is
    --  used for a warning message if we're padding.  For_Component is true
    --  if we're changing the component size and is used for any warning
    --  message. If Align_For_Msg is specified, use that alignment, instead
-   --  of GT's alignment, in giving warnings about unused bits.
+   --  of GT's alignment, in giving warnings about unused
+   --  bits. Check_Overflow is True if we want to force overflow checking; if
+   --  its False, we either don't care about overflow checking of don't want
+   --  to change that field.
 
    procedure Update_GL_Type (GT : GL_Type; MD : MD_Type; Is_Dummy : Boolean)
      with Pre => Is_Empty_GL_Type (GT) or else Is_Dummy_Type (GT)
@@ -176,17 +182,6 @@ package GNATLLVM.GLType is
    --  Return the number of unused bits that are at the end of objects
    --  of type GT.
 
-   function Wider_GL_Type
-     (GT : GL_Type; Unsigned : Boolean := False) return GL_Type
-   with Pre  => Present (GT),
-        Post => Get_Scalar_Bit_Size (Wider_GL_Type'Result) >=
-                Get_Scalar_Bit_Size (GT)
-                and (not Unsigned
-                     or else Is_Unsigned_Type (Wider_GL_Type'Result));
-   --  If GT is narrower than a word, return a type of the same
-   --  signedness that's larger than GT. If Unsigned, force the type
-   --  to be unsigned.
-
    --  Here are the access function to obtain fields from a GL_Type.
    --  Many are overloaded from the functions that obtain these fields from
    --  a GNAT type.
@@ -201,6 +196,9 @@ package GNATLLVM.GLType is
      with Pre => Present (GT), Inline;
 
    function Is_Max_Size (GT : GL_Type)           return Boolean
+     with Pre => Present (GT), Inline;
+
+   function GT_Check_Overflow (GT : GL_Type)     return Boolean
      with Pre => Present (GT), Inline;
 
    function GT_Alignment (GT : GL_Type)          return Nat
@@ -306,9 +304,9 @@ package GNATLLVM.GLType is
    --  Now define functions that operate on GNAT types that we want to
    --  also operate on GL_Type's.
 
-   function Get_Scalar_Bit_Size (GT : GL_Type) return ULL is
-     (Get_Scalar_Bit_Size (Type_Of (GT)))
-     with Pre => Present (GT);
+   function Get_Scalar_Size (GT : GL_Type) return Nat is
+     (Get_Scalar_Size (Type_Of (GT)))
+     with Pre => Is_Scalar_Type (GT);
 
    function Ekind (GT : GL_Type) return Entity_Kind is
      (Ekind (Full_Etype (GT)))
@@ -323,12 +321,13 @@ package GNATLLVM.GLType is
      with Pre => Present (GT);
 
    function Get_Ext_Name (GT : GL_Type; Suffix : String := "") return Name_Id
-   is (Get_Ext_Name (Full_Etype (GT), Suffix))
+   is
+     (Get_Ext_Name (Full_Etype (GT), Suffix))
      with Pre => Present (GT), Post => Present (Get_Ext_Name'Result);
    --  Returns a Name_Id corresponding to the external name of E
 
-   function Get_Ext_Name (GT : GL_Type; Suffix : String := "") return String
-   is (Get_Name_String (Get_Ext_Name (GT, Suffix)))
+   function Get_Ext_Name (GT : GL_Type; Suffix : String := "") return String is
+     (Get_Name_String (Get_Ext_Name (GT, Suffix)))
      with Pre => Present (GT);
    --  Returns a string corresponding to the external name of E
 
@@ -687,7 +686,8 @@ package GNATLLVM.GLType is
      with Pre => Present (GT);
 
    function Is_Zero_Size (GT : GL_Type) return Boolean is
-     (not Is_Nonnative_Type (GT) and then GT_Size (GT) = Size_Const_Null)
+     (not Is_Nonnative_Type (GT) and then Present (GT_Size (GT))
+      and then Is_Const_0 (GT_Size (GT)))
      with Pre => Present (GT);
 
    function Is_Zero_Size (V : GL_Value) return Boolean is
@@ -705,6 +705,29 @@ package GNATLLVM.GLType is
    procedure C_Set_Entity
      (V : Value_T; GT : GL_Type; Reference : Boolean := False)
      with Pre => Present (V) and then Present (GT), Inline;
+
+   function Wider_GL_Type (GT : GL_Type) return GL_Type
+     with Pre  => Is_Discrete_Or_Fixed_Point_Type (GT),
+          Post => Get_Scalar_Size (Wider_GL_Type'Result) >=
+                  Get_Scalar_Size (GT)
+                  and then Is_Unsigned_Type (GT) =
+                           Is_Unsigned_Type (Wider_GL_Type'Result);
+   --  If GT is narrower than a word, return a type of the same
+   --  signedness that's larger than GT.
+
+   function Unsigned_GL_Type (GT : GL_Type) return GL_Type is
+     (Full_GL_Type (Stand_Type (Get_Scalar_Size (GT), True)))
+     with Pre  => Is_Discrete_Or_Fixed_Point_Type (GT),
+          Post => Get_Scalar_Size (Unsigned_GL_Type'Result) =
+                  Get_Scalar_Size (GT)
+                  and then Is_Unsigned_Type (Unsigned_GL_Type'Result);
+   function Signed_GL_Type (GT : GL_Type) return GL_Type is
+     (Full_GL_Type (Stand_Type (Get_Scalar_Size (GT), False)))
+     with Pre  => Is_Discrete_Or_Fixed_Point_Type (GT),
+          Post => Get_Scalar_Size (Signed_GL_Type'Result) =
+                  Get_Scalar_Size (GT)
+                  and then not Is_Unsigned_Type (Signed_GL_Type'Result);
+   --  Return a type similar to GT, but that's unsigned or unsigned
 
    pragma Annotate (Xcov, Exempt_On, "Debug helpers");
 

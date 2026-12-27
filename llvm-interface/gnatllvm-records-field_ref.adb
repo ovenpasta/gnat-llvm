@@ -15,10 +15,11 @@
 -- of the license.                                                          --
 ------------------------------------------------------------------------------
 
-with Nlists;   use Nlists;
-with Snames;   use Snames;
-with Table;    use Table;
-with Ttypes;   use Ttypes;
+with Nlists;     use Nlists;
+with Snames;     use Snames;
+with Table;      use Table;
+with Ttypes;     use Ttypes;
+with Uintp.LLVM; use Uintp.LLVM;
 
 with GNATLLVM.Aliasing;     use GNATLLVM.Aliasing;
 with GNATLLVM.Arrays;       use GNATLLVM.Arrays;
@@ -111,7 +112,7 @@ package body GNATLLVM.Records.Field_Ref is
    begin
       --  Ensure R_TE is defined, then find the matching field
 
-      Discard (Type_Of (R_TE));
+      Elaborate (R_TE);
       return Find_Matching_Field (R_TE, In_F);
 
    end Selector_Field;
@@ -165,9 +166,9 @@ package body GNATLLVM.Records.Field_Ref is
       FI      := Field_Info_Table.Table (F_Idx);
       F_GT    := FI.GT;
       Our_Idx := FI.Rec_Info_Idx;
-      Offset  := To_Bytes (Get_Record_Size_So_Far (Rec_Type, V,
-                                                   Start_Idx => First_Idx,
-                                                   Idx       => Our_Idx));
+      Offset  := Get_Record_Size_So_Far_In_Bytes (Rec_Type, V,
+                                                  Start_Idx => First_Idx,
+                                                  Idx       => Our_Idx);
       RI      := Record_Info_Table.Table (Our_Idx);
 
       --  If this is the "_parent" field, just do a conversion so we point
@@ -175,7 +176,7 @@ package body GNATLLVM.Records.Field_Ref is
       --  a reference to its discrminant.
 
       if Chars (Our_Field) = Name_uParent then
-         Result := Ptr_To_Ref (V, F_GT);
+         Result := G_Is_Ref (V, F_GT);
          Add_To_LValue_List (Result);
          return Result;
 
@@ -185,10 +186,10 @@ package body GNATLLVM.Records.Field_Ref is
 
       elsif Present (RI.GT) then
          pragma Assert (not Is_Bitfield (Field));
-         Result := GEP (SSI_GL_Type, Pointer_Cast (V, A_Char_GL_Type),
-                        (1 => Offset));
+         Result :=
+           GEP (SSI_GL_Type, G_Is_Ref (V, SSI_GL_Type), (1 => Offset));
          Set_Alignment (Result, Nat'Min (Alignment (V), Alignment (Offset)));
-         return Ptr_To_Ref (Result, F_GT);
+         return G_Is_Ref (Result, F_GT);
       end if;
 
       --  Get the primitive form of V and make sure that it's not a fat or
@@ -204,8 +205,7 @@ package body GNATLLVM.Records.Field_Ref is
 
       if Our_Idx /= First_Idx then
          Result := Set_Alignment
-           (GEP (SSI_GL_Type, Pointer_Cast (Result, A_Char_GL_Type),
-                 (1 => Offset)),
+           (GEP (SSI_GL_Type, G_Is_Ref (Result, SSI_GL_Type), (1 => Offset)),
             Nat'Min (Alignment (V), Alignment (Offset)));
       end if;
 
@@ -213,10 +213,8 @@ package body GNATLLVM.Records.Field_Ref is
       --  type of this piece (which has no corresponding GNAT type).
 
       if Is_Nonnative_Type (Rec_Type) then
-         Result    :=
-           Ptr_To_Relationship (Result, Pointer_Type (RI.MD), Rec_GT,
-                                Reference_To_Unknown);
-         Set_Unknown_MD (Result, RI.MD);
+         Result    := G_Is_Relationship (Result, Rec_GT, Reference_To_Unknown,
+                                         Unknown_MD => RI.MD);
          Result_MD := RI.MD;
       else
          Result    := Convert_Ref (Result, Rec_GT);
@@ -231,15 +229,7 @@ package body GNATLLVM.Records.Field_Ref is
          Result, Result_MD,
          (1 => Const_Null_32, 2 => Const_Int_32 (ULL (FI.Field_Ordinal))));
 
-      --  If we've set this to a an unknown reference, set the type so that
-      --  we know what we're pointing to.
-
       Maybe_Initialize_TBAA_For_Field (Result, Field, F_GT);
-
-      if Is_Bitfield (Field) then
-         Set_Unknown_MD (Result, Element_Type (Result_MD, FI.Field_Ordinal));
-      end if;
-
       return Result;
 
    end Record_Field_Offset;
@@ -434,7 +424,7 @@ package body GNATLLVM.Records.Field_Ref is
    begin
       --  Ensure TE is elaborated since we may need info about this field
 
-      Discard (Type_Of (TE));
+      Elaborate (TE);
       return Find_Matching_Field (TE, F);
    end Field_To_Use;
 
@@ -559,9 +549,9 @@ package body GNATLLVM.Records.Field_Ref is
 
    function Is_Normalized (BRD : Bitfield_Ref_Desc) return Boolean is
    begin
-      return Present (BRD) and then BRD.Size <= Max_Int_Size
+      return Present (BRD) and then BRD.Size <= ULL (Max_Int_Size)
         and then not Is_Padded_GL_Type (BRD.GT)
-        and then (not Is_Reference (BRD.LHS) or else BRD.Offset < BPU);
+        and then (not Is_Reference (BRD.LHS) or else BRD.Offset < UBPU);
    end Is_Normalized;
 
    ---------------
@@ -583,13 +573,16 @@ package body GNATLLVM.Records.Field_Ref is
       --  Next see if we have a reference but the bit offet is larger
       --  than a byte. If so, update the address and bit offset.
 
-      if Is_Reference (Out_BRD.LHS) and then Out_BRD.Offset >=  BPU then
-         Out_BRD.LHS := Ptr_To_Relationship (Out_BRD.LHS, Void_Ptr_MD,
-                                             Out_BRD.GT, Reference_To_Unknown);
+      if Is_Reference (Out_BRD.LHS) and then Out_BRD.Offset >=  UBPU then
+         Out_BRD.LHS    := G_Is_Relationship (Out_BRD.LHS, Out_BRD.GT,
+                                              Reference_To_Unknown,
+                                              Unknown_MD =>
+                                                Designated_Type
+                                                  (Type_Of (Out_BRD.LHS)));
          Out_BRD.LHS    := GEP_To_Relationship
            (SSI_GL_Type, Reference_To_Unknown, Out_BRD.LHS, Byte_MD,
-            (1 => Size_Const_Int (ULL (Out_BRD.Offset / BPU))));
-         Out_BRD.Offset := Out_BRD.Offset mod BPU;
+            (1 => Size_Const_Int (Out_BRD.Offset / UBPU)));
+         Out_BRD.Offset := Out_BRD.Offset mod UBPU;
       end if;
 
       return Out_BRD;
@@ -614,11 +607,11 @@ package body GNATLLVM.Records.Field_Ref is
 
       Last_Bitfield : Nat          := 0;
       N             : N_Subexpr_Id := In_N;
-      Bit_Offset    : Nat          := 0;
+      Bit_Offset    : ULL          := 0;
       Offset        : GL_Value     := Size_Const_Null;
       GT            : GL_Type;
       Result        : GL_Value;
-      Size          : Nat;
+      Size          : ULL;
 
    begin
       --  Skip conversions. Record all record and arrays references in our
@@ -678,7 +671,7 @@ package body GNATLLVM.Records.Field_Ref is
       Result := Record_Field_Offset (Get (Result, Any_Reference,
                                           For_LHS => True),
                                      Selector_Field (N));
-      Result := Ptr_To_Ref (Result, SSI_GL_Type);
+      Result := G_Is_Ref (Result, SSI_GL_Type);
       Bit_Offset := +Field_Bit_Offset (Selector_Field (N));
 
       --  Now we process the rest of the component references, from outer
@@ -710,9 +703,9 @@ package body GNATLLVM.Records.Field_Ref is
                pragma Assert (Present (RI.MD));
 
                Offset := Offset +
-                 To_Bytes (Get_Record_Size_So_Far (TE, Result,
-                                                   Start_Idx => R_Ridx,
-                                                   Idx       => F_Ridx)) +
+                 Get_Record_Size_So_Far_In_Bytes (TE, Result,
+                                                  Start_Idx => R_Ridx,
+                                                  Idx       => F_Ridx) +
                  Size_Const_Int (Get_Element_Offset (+RI.MD,
                                                      FI.Field_Ordinal));
                Bit_Offset := Bit_Offset + (+Field_Bit_Offset (F));
@@ -726,9 +719,9 @@ package body GNATLLVM.Records.Field_Ref is
       --  with the normalization call below, but we want to combine
       --  the offsets.
 
-      if Bit_Offset >=  BPU then
-         Offset := Offset + Size_Const_Int (ULL (Bit_Offset / BPU));
-         Bit_Offset := Bit_Offset mod BPU;
+      if Bit_Offset >= UBPU then
+         Offset := Offset + Size_Const_Int (Bit_Offset / UBPU);
+         Bit_Offset := Bit_Offset mod UBPU;
       end if;
 
       --  If we have an offset to add, do it via a GEP
@@ -764,14 +757,13 @@ package body GNATLLVM.Records.Field_Ref is
      (BRD : Bitfield_Ref_Desc; LHS : GL_Value := No_GL_Value) return GL_Value
    is
       F_GT        : constant GL_Type := BRD.GT;
-      F_Bits      : constant Nat     :=
-        Nat (ULL'(+Get_Type_Size (F_GT, Max_Size => True)));
-      Num_Bits    : constant Nat     := BRD.Size;
-      First_Bit   : constant Nat     := BRD.Offset;
-      Needed_Bits : constant Nat     := Byte_Align (First_Bit + Num_Bits);
-      Our_Bits    : constant Nat     :=
+      F_Bits      : constant ULL     := Get_Type_Size (F_GT, Max_Size => True);
+      Num_Bits    : constant ULL     := BRD.Size;
+      First_Bit   : constant ULL     := BRD.Offset;
+      Needed_Bits : constant ULL     := Byte_Align (First_Bit + Num_Bits);
+      Our_Bits    : constant ULL     :=
         (if   Is_Reference (BRD.LHS) then Needed_Bits
-         else Nat (Get_Scalar_Bit_Size (BRD.LHS)));
+         else Get_Type_Size (BRD.LHS));
       Result      : GL_Value         := BRD.LHS;
 
    begin
@@ -791,7 +783,7 @@ package body GNATLLVM.Records.Field_Ref is
       --  wide enough to represent that number of bytes, we can load those
       --  bytes, shift the data to the low-order bits, and truncate.
 
-      if not Emit_C or else Our_Bits <= Max_Int_Size then
+      if not Emit_C or else Our_Bits <= ULL (Max_Int_Size) then
          declare
             MD : constant MD_Type :=
               (if   Is_Reference (Result) then Int_Ty (Needed_Bits)
@@ -803,10 +795,9 @@ package body GNATLLVM.Records.Field_Ref is
             --  location within the field.
 
             if Is_Reference (Result) then
-               Result := Ptr_To_Relationship (Result, Pointer_Type (MD),
-                                              Reference_To_Unknown);
+               Result := G_Is_Relationship (Result, F_GT, Reference_To_Unknown,
+                                            Unknown_MD => MD);
 
-               Set_Unknown_MD (Result, MD);
                Result := Get (Result, Unknown);
             end if;
 
@@ -814,8 +805,8 @@ package body GNATLLVM.Records.Field_Ref is
 
             if First_Bit /= 0 then
                Result := L_Shr (Result,
-                                G (Const_Int (+MD, ULL (First_Bit), False),
-                                   F_GT, MD, Unknown));
+                                G (Const_Int (+MD, First_Bit, False), F_GT, MD,
+                                   Unknown));
             end if;
 
             if Num_Bits /= Our_Bits then
@@ -832,7 +823,7 @@ package body GNATLLVM.Records.Field_Ref is
       --  extract the needed bits, and truncate to the actual size, if
       --  necessary.
 
-      elsif Needed_Bits = Max_Int_Size + BPU then
+      elsif Needed_Bits = ULL (Max_Int_Size + BPU) then
          declare
             Low_Addr    : constant GL_Value :=
               (if   Bytes_Big_Endian
@@ -842,7 +833,7 @@ package body GNATLLVM.Records.Field_Ref is
             High_Addr   : constant GL_Value :=
               (if   Bytes_Big_Endian then Result
                else GEP (A_Char_GL_Type, Result,
-                         (1 => To_Bytes (Get_Type_Size (Max_Int_T)))));
+                         (1 => Get_Type_Size_In_Bytes (Max_Int_T))));
             High_Ptr    : constant GL_Value :=
               Convert_Ref (High_Addr, SSI_GL_Type);
             Byte        : constant GL_Value := Load (High_Ptr);
@@ -856,10 +847,9 @@ package body GNATLLVM.Records.Field_Ref is
             Result := Call_Intrinsic ("llvm.fshr",
                                       (1 => High_Part, 2 => Low_Part,
                                        3 => Const_Int (Max_Int_GL_Type,
-                                                       ULL (First_Bit),
-                                                       False)));
+                                                       First_Bit, False)));
 
-            if Num_Bits /= Max_Int_Size then
+            if Num_Bits /= ULL (Max_Int_Size) then
                Result := Trunc_To_Relationship (Result, Int_Ty (Num_Bits),
                                                 Unknown);
             end if;
@@ -871,11 +861,10 @@ package body GNATLLVM.Records.Field_Ref is
          raise Program_Error with "invalid bitfield load";
       end if;
 
-      --  At this point, we have an integer type and now have to
-      --  possibly convert it to the type of the field.  There are a
-      --  few possibilies that type. If it's an integer, we
-      --  may have to extend or truncate to the appropriate integer
-      --  type.
+      --  At this point, we have an integer type and now have to possibly
+      --  convert it to the type of the field.  There are a few possibilies
+      --  for that type. If it's an integer, we may have to extend or
+      --  truncate to the appropriate integer type.
 
       if Is_Integer_Type (F_GT) or else Is_Enumeration_Type (F_GT) then
          if Num_Bits = F_Bits then
@@ -888,29 +877,28 @@ package body GNATLLVM.Records.Field_Ref is
             return S_Ext (Result, F_GT);
          end if;
 
-         --  If the result is a pointer or FP type, the sizes must match
-         --  and we do the conversion by casting bits.
+      --  If the result is a pointer or FP type, the sizes must match and
+      --  we do the conversion by casting bits.
 
       elsif Is_Floating_Point_Type (F_GT) then
          return Bit_Cast (Result, F_GT);
       elsif  Is_Access_Type (F_GT) then
          return Int_To_Ptr (Result, F_GT);
 
-         --  The final case is when we have a small structure. In that case,
-         --  the bitcast instruction isn't supported and we have no choice
-         --  but to store the data into memory.
+      --  The final case is when we have a small structure. In that case,
+      --  the bitcast instruction isn't supported and we have no choice
+      --  but to store the data into memory.
 
       else
          declare
             Memory         : constant GL_Value :=
               (if   Present (LHS) then LHS
                else Allocate_For_Type (F_GT));
-            Mem_As_Int_Ptr : GL_Value          :=
-              Ptr_To_Relationship (Memory, Pointer_Type (Type_Of (Result)),
-                                   F_GT, Reference_To_Unknown);
+            Mem_As_Int_Ptr : constant GL_Value :=
+              G_Is_Relationship (Memory, F_GT, Reference_To_Unknown,
+                                Unknown_MD => Type_Of (Related_Type (Result)));
 
          begin
-            Set_Unknown_MD (Mem_As_Int_Ptr, Type_Of (Related_Type (Result)));
             Store (Result, Mem_As_Int_Ptr);
             return Memory;
          end;
@@ -926,14 +914,12 @@ package body GNATLLVM.Records.Field_Ref is
    is
       Have_Ref    : constant Boolean := Is_Reference (BRD.LHS);
       F_GT        : constant GL_Type := BRD.GT;
-      F_Bits      : constant Nat     :=
-        Nat (ULL'(+Get_Type_Size (F_GT, Max_Size => True)));
-      Num_Bits    : constant Nat     := BRD.Size;
-      First_Bit   : constant Nat     := BRD.Offset;
-      Needed_Bits : constant Nat     := Byte_Align (First_Bit + Num_Bits);
-      Our_Bits    : constant Nat     :=
-        (if   Have_Ref then Needed_Bits
-         else Nat (Get_Scalar_Bit_Size ((BRD.LHS))));
+      F_Bits      : constant ULL     := Get_Type_Size (F_GT, Max_Size => True);
+      Num_Bits    : constant ULL     := BRD.Size;
+      First_Bit   : constant ULL     := BRD.Offset;
+      Needed_Bits : constant ULL     := Byte_Align (First_Bit + Num_Bits);
+      Our_Bits    : constant ULL     :=
+        (if   Have_Ref then Needed_Bits else Get_Type_Size ((BRD.LHS)));
       F_MD        : constant MD_Type := Int_Ty (F_Bits);
       New_F_MD    : constant MD_Type := Int_Ty (Num_Bits);
       New_RHS     : GL_Value         := Convert_GT (RHS, F_GT);
@@ -958,9 +944,8 @@ package body GNATLLVM.Records.Field_Ref is
                           F_GT, F_MD, Unknown);
          else
             New_RHS := Get (New_RHS, Reference, For_LHS => True);
-            New_RHS := Ptr_To_Relationship (New_RHS, Pointer_Type (F_MD),
-                                            Reference_To_Unknown);
-            Set_Unknown_MD (New_RHS, F_MD);
+            New_RHS := G_Is_Relationship (New_RHS, F_GT, Reference_To_Unknown,
+                                          Unknown_MD => F_MD);
          end if;
       end if;
 
@@ -968,8 +953,27 @@ package body GNATLLVM.Records.Field_Ref is
       --  bits corresponding to the field.
 
       if Is_Reference (New_RHS) then
+
+         --  Always do a byte-aligned load to avod undefined behavior
+
+         if Num_Bits mod UBPU /= 0 then
+
+            declare
+               Aligned_MD : constant MD_Type := Int_Ty (Byte_Align (Num_Bits));
+
+            begin
+               New_RHS := G_Is_Relationship (New_RHS, F_GT,
+                                             Reference_To_Unknown,
+                                             Unknown_MD => Aligned_MD);
+            end;
+         end if;
+
          New_RHS := Load (New_RHS);
       end if;
+
+      --  Truncate to exactly Num_Bits.  For the non-byte-aligned path above
+      --  this emits trunc iW->iN, forcing SelectionDAG to mask the upper
+      --  bits.  For the byte-aligned path it is a no-op.
 
       New_RHS := Trunc_To_Relationship (New_RHS, New_F_MD, Unknown);
 
@@ -978,12 +982,12 @@ package body GNATLLVM.Records.Field_Ref is
       --  bytes, we can load those bytes, shift the RHS to the proper place,
       --  mask out those bits, and "or" in the RHS.
 
-      if not Emit_C or else Our_Bits <= Max_Int_Size then
+      if not Emit_C or else Our_Bits <= ULL (Max_Int_Size) then
          declare
             Orig_MD     : constant MD_Type  := Type_Of (BRD.LHS);
             MD          : constant MD_Type  := Int_Ty (Our_Bits);
             Shift_Count : constant GL_Value :=
-              G (Const_Int (+MD, ULL (First_Bit), False), F_GT, MD, Unknown);
+              G (Const_Int (+MD, First_Bit, False), F_GT, MD, Unknown);
             Ones        : constant GL_Value :=
               Z_Ext_To_Relationship (G (Const_Ones (+New_F_MD), F_GT,
                                         New_F_MD, Unknown),
@@ -1006,9 +1010,8 @@ package body GNATLLVM.Records.Field_Ref is
                   return No_GL_Value;
                end if;
 
-               LHS_Ptr := Ptr_To_Relationship (LHS, Pointer_Type (MD),
-                                               Reference_To_Unknown);
-               Set_Unknown_MD (LHS_Ptr, MD);
+               LHS_Ptr := G_Is_Relationship (LHS, F_GT, Reference_To_Unknown,
+                                             Unknown_MD => MD);
                LHS := Load (LHS_Ptr);
             elsif Is_Undef (LHS) then
                LHS := G (Const_Null (MD), F_GT, MD, Unknown);
@@ -1061,7 +1064,7 @@ package body GNATLLVM.Records.Field_Ref is
          --  to get the new low-order part and right the maximum integer
          --  size minus the first bit position to get the high-order part.
 
-      elsif Have_Ref and then Needed_Bits = Max_Int_Size + BPU then
+      elsif Have_Ref and then Needed_Bits = ULL (Max_Int_Size + BPU) then
          declare
             Low_Addr    : constant GL_Value :=
               (if   Bytes_Big_Endian
@@ -1071,16 +1074,16 @@ package body GNATLLVM.Records.Field_Ref is
             High_Addr   : constant GL_Value :=
               (if   Bytes_Big_Endian then Convert_Ref (BRD.LHS, SSI_GL_Type)
                else GEP (A_Char_GL_Type, BRD.LHS,
-                         (1 => To_Bytes (Get_Type_Size (+New_F_MD)))));
+                         (1 => Get_Type_Size_In_Bytes (New_F_MD))));
             Low_Ptr     : constant GL_Value :=
               Convert_Ref (Low_Addr, Max_Int_GL_Type);
             High_Ptr    : constant GL_Value :=
               Convert_Ref (High_Addr, SSI_GL_Type);
             Shift_Cnt_L : constant GL_Value :=
-              G (Const_Int (Max_Int_T, ULL (First_Bit), False), F_GT,
-                 Max_Int_MD, Unknown);
+              G (Const_Int (Max_Int_T, First_Bit, False), F_GT, Max_Int_MD,
+                 Unknown);
             Shift_Cnt_H : constant GL_Value :=
-              G (Const_Int (Max_Int_T, ULL (Max_Int_Size - First_Bit), False),
+              G (Const_Int (Max_Int_T, ULL (Max_Int_Size) - First_Bit, False),
                  F_GT, Max_Int_MD, Unknown);
             Ones        : constant GL_Value :=
               Z_Ext_To_Relationship (G (Const_Ones (+New_F_MD),

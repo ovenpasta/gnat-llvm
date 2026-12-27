@@ -22,7 +22,6 @@ with Interfaces.C;
 with LLVM.Types; use LLVM.Types;
 
 with Einfo.Entities; use Einfo.Entities;
-with Namet;          use Namet;
 with Sinfo.Nodes;    use Sinfo.Nodes;
 with Types;          use Types;
 
@@ -49,26 +48,26 @@ package CCG is
      range Global_Decl_Idx_Low_Bound .. Global_Decl_Idx_High_Bound;
    Global_Decl_Idx_Start      : constant Global_Decl_Idx :=
      Global_Decl_Idx_Low_Bound + 1;
-   Empty_Global_Decl_Idx      : constant Global_Decl_Idx  :=
+   No_Global_Decl_Idx         : constant Global_Decl_Idx  :=
      Global_Decl_Idx_Low_Bound;
 
    Local_Decl_Idx_Low_Bound   : constant := 300_000_000;
    Local_Decl_Idx_High_Bound  : constant := 399_999_999;
    type Local_Decl_Idx is
      range Local_Decl_Idx_Low_Bound .. Local_Decl_Idx_High_Bound;
-   Empty_Local_Decl_Idx       : constant Local_Decl_Idx  :=
+   No_Local_Decl_Idx          : constant Local_Decl_Idx  :=
      Local_Decl_Idx_Low_Bound;
 
    Stmt_Idx_Low_Bound         : constant := 400_000_000;
    Stmt_Idx_High_Bound        : constant := 499_999_999;
    type Stmt_Idx is range Stmt_Idx_Low_Bound .. Stmt_Idx_High_Bound;
-   Empty_Stmt_Idx             : constant Stmt_Idx        :=
+   No_Stmt_Idx               : constant Stmt_Idx        :=
      Stmt_Idx_Low_Bound;
 
    Flow_Idx_Low_Bound         : constant := 500_000_000;
    Flow_Idx_High_Bound        : constant := 599_999_999;
    type Flow_Idx is range Flow_Idx_Low_Bound .. Flow_Idx_High_Bound;
-   Empty_Flow_Idx             : constant Flow_Idx := Flow_Idx_Low_Bound;
+   No_Flow_Idx             : constant Flow_Idx := Flow_Idx_Low_Bound;
 
    --  Line_Idx is 6xx_xxx_xxx, Case_Idx is 7xx_xxx_xxx, and If_Idx is
    --  8xx_xxx_xxx (in ccg-flow.ads). Subprogram_Idx (in ccg-subprograms.adb)
@@ -82,31 +81,26 @@ package CCG is
    --  procedures manage those lists.
 
    function Present (Idx : Global_Decl_Idx) return Boolean is
-     (Idx /= Empty_Global_Decl_Idx);
+     (Idx /= No_Global_Decl_Idx);
    function Present (Idx : Local_Decl_Idx)  return Boolean is
-     (Idx /= Empty_Local_Decl_Idx);
+     (Idx /= No_Local_Decl_Idx);
    function Present (Idx : Stmt_Idx)        return Boolean is
-     (Idx /= Empty_Stmt_Idx);
+     (Idx /= No_Stmt_Idx);
    function Present (Idx : Flow_Idx)        return Boolean is
-    (Idx /= Empty_Flow_Idx);
+    (Idx /= No_Flow_Idx);
 
    function No (Idx : Global_Decl_Idx)      return Boolean is
-     (Idx = Empty_Global_Decl_Idx);
+     (Idx = No_Global_Decl_Idx);
    function No (Idx : Local_Decl_Idx)       return Boolean is
-     (Idx = Empty_Local_Decl_Idx);
+     (Idx = No_Local_Decl_Idx);
    function No (Idx : Stmt_Idx)             return Boolean is
-     (Idx = Empty_Stmt_Idx);
+     (Idx = No_Stmt_Idx);
    function No (Idx : Flow_Idx)             return Boolean is
-     (Idx = Empty_Flow_Idx);
+     (Idx = No_Flow_Idx);
 
    package Value_Sets is new Ada.Containers.Hashed_Sets
      (Element_Type        => Value_T,
       Hash                => Hash_Value,
-      Equivalent_Elements => "=");
-
-   package BB_Sets is new Ada.Containers.Hashed_Sets
-     (Element_Type        => Basic_Block_T,
-      Hash                => Hash_BB,
       Equivalent_Elements => "=");
 
    Lowest_Line_Number : Physical_Line_Number := Physical_Line_Number'First;
@@ -132,20 +126,6 @@ package CCG is
    --  Make a pass over everything we added to the source order and
    --  set up to be notified if any of them have been deleted.
 
-   procedure C_Set_Field_Info
-     (UID         : Unique_Id;
-      Idx         : Nat;
-      Name        : Name_Id   := No_Name;
-      Entity      : Entity_Id := Empty;
-      Is_Padding  : Boolean   := False;
-      Is_Bitfield : Boolean   := False);
-   --  Say what field Idx in the struct temporarily denoted by SID is used for
-
-   procedure C_Set_Struct (UID : Unique_Id; T : Type_T)
-     with Pre => Present (T), Inline;
-   --  Indicate that the previous calls to C_Set_Field_Info for SID
-   --  were for LLVM struct type T.
-
    procedure C_Set_MD_Type (V : Value_T; MD : MD_Type)
      with Pre => Present (V) and then Present (MD), Inline;
    --  Indicate that V was created to be of the MD_Type
@@ -168,18 +148,9 @@ package CCG is
      with Pre => Present (T), Inline;
    --  Indicate that E is the entity corresponding to T
 
-   procedure C_Set_Parameter (UID : Unique_Id; Idx : Nat; Entity : Entity_Id);
-   --  Give the entity corresponding to parameter Idx of the function that
-   --  will be denoted by UID
-
    procedure C_Set_Elab_Proc (V : Value_T; For_Body : Boolean)
      with Pre => Present (V);
    --  Indicate that V is an elab proc and which one it is
-
-   procedure C_Set_Function (UID : Unique_Id; V : Value_T)
-     with Pre => Present (V);
-   --  Indicate that the previous calls to Set_Parameter_Info for UID
-   --  were for LLVM value V.
 
    procedure C_Note_Enum (TE : E_Enumeration_Type_Id);
    --  Indicate that we're processing the declaration of TE, an enumeration

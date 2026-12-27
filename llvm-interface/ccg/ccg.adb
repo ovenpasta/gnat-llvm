@@ -76,57 +76,6 @@ package body CCG is
 
    procedure C_Protect_Source_Order renames Protect_Source_Order;
 
-   ----------------------
-   -- C_Set_Field_Info --
-   ----------------------
-
-   procedure C_Set_Field_Info
-     (UID         : Unique_Id;
-      Idx         : Nat;
-      Name        : Name_Id   := No_Name;
-      Entity      : Entity_Id := Types.Empty;
-      Is_Padding  : Boolean   := False;
-      Is_Bitfield : Boolean   := False) is
-   begin
-      if Use_FE_Data then
-         Set_Field_C_Info (UID, Idx, Name, Entity, Is_Padding, Is_Bitfield);
-      end if;
-   end C_Set_Field_Info;
-
-   ------------------
-   -- C_Set_Struct --
-   ------------------
-
-   procedure C_Set_Struct (UID : Unique_Id; T : Type_T) is
-   begin
-      if Use_FE_Data then
-         Set_Struct (UID, T);
-      end if;
-   end C_Set_Struct;
-
-   ---------------------
-   -- C_Set_Parameter --
-   ---------------------
-
-   procedure C_Set_Parameter
-     (UID : Unique_Id; Idx : Nat; Entity : Entity_Id) is
-   begin
-      if Use_FE_Data then
-         Set_Parameter (UID, Idx, Entity);
-      end if;
-   end C_Set_Parameter;
-
-   --------------------
-   -- C_Set_Function --
-   --------------------
-
-   procedure C_Set_Function (UID : Unique_Id; V : Value_T) is
-   begin
-      if Use_FE_Data then
-         Set_Function (UID, V);
-      end if;
-   end C_Set_Function;
-
    -------------------
    -- C_Set_MD_Type --
    -------------------
@@ -142,11 +91,17 @@ package body CCG is
       --  If this is a global variable or function, set the type
       --  corresponding to the name in case the optimizer recreates this
       --  value as a different value. Also set the equalence between the
-      --  object's type and what MD points to.
+      --  object's type and what MD points to, but only do the latter if
+      --  we haven't already set an MD type for it. This is because a GEP
+      --  might have been applied to this and returned the value when the
+      --  access was to a portion of the value.
 
       if Is_A_Global_Variable (V) or else Is_A_Function (V) then
          Set_MD_Type (Get_Value_Name (V), MD);
-         C_Set_MD_Type (Global_Get_Value_Type (V), Designated_Type (MD));
+
+         if No (Get_MD_Type (Global_Get_Value_Type (V))) then
+            C_Set_MD_Type (Global_Get_Value_Type (V), Designated_Type (MD));
+         end if;
       end if;
 
       --  If this value has already been used for multiple MD types, we

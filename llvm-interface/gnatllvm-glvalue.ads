@@ -21,6 +21,8 @@ with Einfo.Utils; use Einfo.Utils;
 with Sem_Util;    use Sem_Util; use Sem_Util.Storage_Model_Support;
 with Snames;      use Snames;
 
+with Uintp.LLVM; use Uintp.LLVM;
+
 with GNATLLVM.MDType;  use GNATLLVM.MDType;
 with GNATLLVM.Wrapper; use GNATLLVM.Wrapper;
 
@@ -380,10 +382,6 @@ package GNATLLVM.GLValue is
       --  if a scalar type). If TBAA_Type isn't Present, this value is
       --  undefined.
 
-      Unknown_MD           : MD_Type;
-      --  If Relationship is Reference_To_Unknown, this gives the
-      --  MD_Type of the object being referenced.
-
    end record;
    --  We want to put a Predicate on this, but can't, so we need to make
    --  a subtype for that purpose.
@@ -430,8 +428,7 @@ package GNATLLVM.GLValue is
       Aliases_All  => False,
       SM_Object    => Empty,
       TBAA_Type    => No_Metadata_T,
-      TBAA_Offset  => 0,
-      Unknown_MD   => No_MD_Type);
+      TBAA_Offset  => 0);
 
    function Present (V : GL_Value) return Boolean      is (Present (V.Value));
    function No      (V : GL_Value) return Boolean      is (No      (V.Value));
@@ -493,9 +490,6 @@ package GNATLLVM.GLValue is
      with Pre => Present (V);
 
    function TBAA_Offset  (V : GL_Value)  return ULL        is (V.TBAA_Offset)
-     with Pre => Present (V);
-
-   function Unknown_MD   (V : GL_Value)  return MD_Type    is (V.Unknown_MD)
      with Pre => Present (V);
 
    --  Define functions about relationships
@@ -566,16 +560,22 @@ package GNATLLVM.GLValue is
       with Pre => Present (V);
 
    function Type_For_Relationship
-     (GT : GL_Type; R : GL_Relationship) return MD_Type
+     (GT         : GL_Type;
+      R          : GL_Relationship;
+      Unknown_MD : MD_Type := No_MD_Type) return MD_Type
      with Post => Present (Type_For_Relationship'Result);
    function Type_For_Relationship
-     (V : GL_Value; R : GL_Relationship) return MD_Type
+     (V          : GL_Value;
+      R          : GL_Relationship;
+      Unknown_MD : MD_Type := No_MD_Type) return MD_Type
    is
-     (Type_For_Relationship (Related_Type (V), R))
+     (Type_For_Relationship (Related_Type (V), R, Unknown_MD))
      with Pre => Present (V), Post => Present (Type_For_Relationship'Result);
    --  Return the MD_Type corresponding to a value of relationship R to GT.
    --  If this is a kind of relationship where we don't need a GT, it may
-   --  be omitted. This applies to subprogram types.
+   --  be omitted. This applies to subprogram types. Unknown_MD, if specified,
+   --  is the MD_Type to be used when R is Unknown and is passed down if
+   --  R is Reference_To_Unknown.
 
    --  Constructors for a GL_Value
 
@@ -592,8 +592,7 @@ package GNATLLVM.GLValue is
       Aliases_All : Boolean           := False;
       SM_Object   : Opt_E_Variable_Id := Empty;
       TBAA_Type   : Metadata_T        := No_Metadata_T;
-      TBAA_Offset : ULL               := 0;
-      Unknown_MD  : MD_Type           := No_MD_Type) return GL_Value
+      TBAA_Offset : ULL               := 0) return GL_Value
      with Pre => Present (V) and then Present (GT), Inline;
    --  Raw constructor that allows full specification of all fields
 
@@ -612,11 +611,20 @@ package GNATLLVM.GLValue is
          Aliases_All => Aliases_All (GV),
          SM_Object   => SM_Object   (GV),
          TBAA_Type   => TBAA_Type   (GV),
-         TBAA_Offset => TBAA_Offset (GV),
-         Unknown_MD  => Unknown_MD (GV)))
+         TBAA_Offset => TBAA_Offset (GV)))
      with Pre  => Present (V) and then Present (GT) and then Present (GV),
           Post => Present (GM'Result);
    --  Likewise, but copy all but types and relationship from an existing value
+
+   function GM_TBAA
+     (V  : GL_Value;
+      GT : GL_Type;
+      MD : MD_Type;
+      R  : GL_Relationship := Data;
+      GV : GL_Value) return GL_Value
+     with Pre  => Present (V) and then Present (GT) and then Present (GV),
+     Post => Present (GM_TBAA'Result);
+   --  Likewise, but update TBAA if it would have changed
 
    function G_From (V : Value_T; GV : GL_Value) return GL_Value is
      (GM (V, Related_Type (GV), Type_Of (GV), Relationship (GV), GV))
@@ -630,57 +638,61 @@ package GNATLLVM.GLValue is
           Relationship (V), V))
      with Pre  => Present (V) and then Present (GT),
           Post => Present (G_Is'Result);
-   --  Constructor for case where we want to show that V has a different type
-
-   function G_Is_Ref (V : GL_Value; GT : GL_Type) return GL_Value is
-     (GM (+V, GT, Type_For_Relationship (GT, Ref (Relationship (V))),
-          Ref (Relationship (V)), V))
-     with Pre  => Present (V) and then Present (GT),
-          Post => Present (G_Is_Ref'Result);
-   --  Constructor for case where we want to show that V has a different type
-
+   function G_Is (V : GL_Value; MD : MD_Type) return GL_Value is
+     (GM (+V, Related_Type (V), MD, Relationship (V), V))
+     with Pre  => Present (V) and then Present (MD),
+          Post => Present (G_Is'Result);
    function G_Is (V : GL_Value; T : GL_Value) return GL_Value is
      (GM (+V, Related_Type (T),
           Type_For_Relationship (Related_Type (T), Relationship (V)),
           Relationship (V), V))
      with Pre  => Present (V) and then Present (T),
           Post => Present (G_Is'Result);
+   --  Constructors for cases where we want to show that V has a different type
+
+   function G_Is_Ref (V : GL_Value; GT : GL_Type) return GL_Value
+     with Pre  => Present (V) and then Present (GT),
+          Post => Present (G_Is_Ref'Result);
+   --  Constructor for case where we want to show that V has a different type
 
    function G_Is_Relationship
-     (V : GL_Value; GT : GL_Type; R : GL_Relationship) return GL_Value
+     (V          : GL_Value;
+      GT         : GL_Type;
+      R          : GL_Relationship;
+      Unknown_MD : MD_Type := No_MD_Type) return GL_Value
    is
-     (GM (+V, GT, Type_For_Relationship (GT, R), R, V))
+     (GM_TBAA (V, GT, Type_For_Relationship (GT, R, Unknown_MD), R, V))
      with Pre  => Present (V) and then Present (GT),
           Post => Present (G_Is_Relationship'Result);
-   --  Constructor for case where we want to show that V has a different type
-   --  and relationship.
-
    function G_Is_Relationship
-     (V : GL_Value; T : GL_Value; R : GL_Relationship) return GL_Value
+     (V          : GL_Value;
+      T          : GL_Value;
+      R          : GL_Relationship;
+      Unknown_MD : MD_Type := No_MD_Type) return GL_Value
    is
-     (GM (+V, Related_Type (T), Type_For_Relationship (Related_Type (T), R),
-          R, V))
+     (GM_TBAA (V, Related_Type (T),
+               Type_For_Relationship (Related_Type (T), R, Unknown_MD),
+               R, V))
      with Pre  => Present (V) and then Present (T),
           Post => Present (G_Is_Relationship'Result);
-   --  Constructor for case where we want to show that V has a different type
-   --  and relationship.
-
+   function G_Is_Relationship
+     (V          : GL_Value;
+      T          : GL_Value;
+      Unknown_MD : MD_Type := No_MD_Type) return GL_Value is
+     (GM_TBAA (V, Related_Type (T),
+               Type_For_Relationship (Related_Type (T), Relationship (T),
+                                      Unknown_MD),
+               Relationship (T), V))
+   with Pre  => Present (V) and then Present (T),
+          Post => Present (G_Is_Relationship'Result);
    function G_Is_Relationship
      (V : GL_Value; R : GL_Relationship) return GL_Value
    is
-     (GM (+V, Related_Type (V), Type_Of (V), R, V))
+     (GM_TBAA (V, Related_Type (V), Type_Of (V), R, V))
      with Pre => Present (V), Post => Present (G_Is_Relationship'Result);
    --  Constructor for case where we want to show that V has a
-   --  different relationship.
-
-   function G_Is_Relationship (V : GL_Value; T : GL_Value) return GL_Value is
-     (GM (+V, Related_Type (T),
-          Type_For_Relationship (Related_Type (T), Relationship (T)),
-          Relationship (T), V))
-     with Pre  => Present (V) and then Present (T),
-          Post => Present (G_Is_Relationship'Result);
-   --  Constructor for case where we want to show that V has a different type
-   --  and relationship.
+   --  different type and relationship. Unknown_MD, if specified, is
+   --  the type for Unknown when R is Reference_To_Unknown.
 
    function G_Ref
      (V           : Value_T;
@@ -694,8 +706,7 @@ package GNATLLVM.GLValue is
       Aliases_All : Boolean           := False;
       SM_Object   : Opt_E_Variable_Id := Empty;
       TBAA_Type   : Metadata_T        := No_Metadata_T;
-      TBAA_Offset : ULL               := 0;
-      Unknown_MD  : MD_Type           := No_MD_Type) return GL_Value
+      TBAA_Offset : ULL               := 0) return GL_Value
    is
      (G (V, GT, MD, Relationship_For_Ref (GT),
          Alignment   => Alignment,
@@ -706,8 +717,7 @@ package GNATLLVM.GLValue is
          Aliases_All => Aliases_All,
          SM_Object   => SM_Object,
          TBAA_Type   => TBAA_Type,
-         TBAA_Offset => TBAA_Offset,
-         Unknown_MD  => Unknown_MD))
+         TBAA_Offset => TBAA_Offset))
      with Pre  => Present (V) and then Present (GT),
           Post => Is_Reference (G_Ref'Result);
    --  Constructor for case where we create a value that's a pointer
@@ -725,8 +735,7 @@ package GNATLLVM.GLValue is
              Aliases_All => Aliases_All (GV),
              SM_Object   => SM_Object   (GV),
              TBAA_Type   => TBAA_Type   (GV),
-             TBAA_Offset => TBAA_Offset (GV),
-             Unknown_MD  => Unknown_MD (GV)))
+             TBAA_Offset => TBAA_Offset (GV)))
      with Pre  => Present (V) and then Present (GT) and then Present (GV),
           Post => Is_Reference (GM_Ref'Result);
    --  Likewise, but copy the rest of the attributes from GV
@@ -797,9 +806,6 @@ package GNATLLVM.GLValue is
 
    procedure Set_Aliases_All (V : in out GL_Value; AA : Boolean := True)
      with Pre => Present (V), Post => not AA or else Aliases_All (V), Inline;
-
-   procedure Set_Unknown_MD (V : in out GL_Value; MD : MD_Type)
-     with Pre => Present (V), Post => Unknown_MD (V) = MD, Inline;
 
    procedure Set_TBAA_Type (V : in out GL_Value; MD : Metadata_T)
      with Pre => Present (V), Post => TBAA_Type (V) = MD, inline;
@@ -1086,6 +1092,11 @@ package GNATLLVM.GLValue is
      with Pre => Present (V);
    --  Return True if V is a constant floating point value
 
+   function Is_A_Constant_Int_Or_FP (V : GL_Value) return Boolean is
+     (Is_A_Constant_Int (V) or else Is_A_Constant_FP (V))
+     with Pre => Present (V);
+   --  Return True if V is a constant integer or floating point value
+
    function Is_A_Constant_Aggregate_Zero (V : GL_Value) return Boolean is
      (Present (Is_A_Constant_Aggregate_Zero (+V)))
      with Pre => Present (V);
@@ -1096,18 +1107,33 @@ package GNATLLVM.GLValue is
      with Pre => Present (V);
    --  Return True if V is a null pointer
 
+   function Fits_In_LLI (V : GL_Value) return Boolean is
+     (Const_Int_Fits_In_LLI (+V))
+     with Pre => Is_A_Constant_Int (V);
+   --  Return True iff the value of the constant integer V fits in LLI. This
+   --  looks at the significant bits of the value, not the width of its type:
+   --  a small value in a wide type (e.g. 1 in a 128-bit type) fits and stays
+   --  on the fast 64-bit path, and this is exactly the condition under which
+   --  Const_Int_Get_S_Ext_Value is defined.
+
+   function Fits_In_ULL (V : GL_Value) return Boolean is
+     (Const_Int_Fits_In_ULL (+V))
+     with Pre => Is_A_Constant_Int (V);
+   --  Likewise for ULL and Const_Int_Get_Z_Ext_Value
+
    function Get_Const_Int_Value (V : GL_Value) return LLI is
      (LLI (Const_Int_Get_S_Ext_Value (+V)))
-     with Pre => Is_A_Constant_Int (V);
-   --  V is a constant integer; get its value
+     with Pre => Is_A_Constant_Int (V) and then Fits_In_LLI (V);
+   --  V is a constant integer whose value fits in LLI; get that value.
+   --  Use UI_From_GL_Value to get the value of a constant of any width.
 
    function Get_Const_Int_Value_ULL (V : GL_Value) return ULL is
      (ULL (Const_Int_Get_Z_Ext_Value (+V)))
-     with Pre => Is_A_Constant_Int (V);
+     with Pre => Is_A_Constant_Int (V) and then Fits_In_ULL (V);
 
    function Get_Const_Int_Value_Nat (V : GL_Value) return Nat is
      (Nat (Const_Int_Get_S_Ext_Value (+V)))
-     with Pre => Is_A_Constant_Int (V);
+     with Pre => Is_A_Constant_Int (V) and then Fits_In_LLI (V);
 
    function "+" (V : GL_Value) return LLI is
      (Get_Const_Int_Value (V));
@@ -1116,9 +1142,13 @@ package GNATLLVM.GLValue is
    function "+" (V : GL_Value) return ULL is
      (Get_Const_Int_Value_ULL (V));
 
-   function UI_From_GL_Value (V : GL_Value) return Uint is
-     (UI_From_LLI (+V))
-     with Pre => Is_A_Constant_Int (V);
+   function UI_From_GL_Value (V : GL_Value) return Uint
+     with Pre  => Is_A_Constant_Int (V),
+          Post => UI_To_LLVM (+Type_Of (V), UI_From_GL_Value'Result) = +V;
+   --  V is a constant integer of any width; get its value as a Uint,
+   --  interpreting the bits as unsigned iff V's type is unsigned. The
+   --  postcondition verifies that the result converts back to exactly
+   --  the constant we started with.
    function "+" (V : GL_Value) return Uint renames UI_From_GL_Value;
 
    function Get_Value_Name (V : GL_Value) return String is
@@ -1212,13 +1242,13 @@ package GNATLLVM.GLValue is
      with Pre => Is_A_Function (V), Inline;
    --  Add the Readonly attribute to parameter with index Idx
 
-   procedure Add_Readonly_Attribute (V : GL_Value)
-     with Pre => Is_A_Function (V), Inline;
-   --  Add the Readonly attribute to V
-
    procedure Add_Writeonly_Attribute (V : GL_Value; Idx : Integer)
      with Pre => Is_A_Function (V), Inline;
    --  Add the Writeonly attribute to parameter with index Idx
+
+   procedure Add_Optimize_For_Size_Attribute (V : GL_Value)
+     with Pre => Is_A_Function (V), Inline;
+   --  Add the OptimizeForSize attribute to function V
 
    procedure Add_Opt_For_Fuzzing_Attribute (V : GL_Value)
      with Pre => Is_A_Function (V), Inline;
@@ -1228,9 +1258,21 @@ package GNATLLVM.GLValue is
      with Pre => Is_A_Function (V), Inline;
    --  Add the SanitizeAddress attribute to function V
 
+   procedure Add_Sanitize_HW_Address_Attribute (V : GL_Value)
+     with Pre => Is_A_Function (V), Inline;
+   --  Add the SanitizeHWAddress attribute to function V
+
    procedure Add_No_Implicit_Float_Attribute (V : GL_Value)
      with Pre => Is_A_Function (V), Inline;
    --  Add the NoImplicitFloat attribute to function V
+
+   procedure Add_Hardware_Shadow_Stack_Attribute (V : GL_Value)
+     with Pre => Is_A_Function (V), Inline;
+   --  Add the "hw-shadow-stack" attribute to function V
+
+   procedure Add_No_Red_Zone_Attribute (V : GL_Value)
+     with Pre => Is_A_Function (V), Inline;
+   --  Add the NoRedZone attribute to function V
 
    procedure Set_DSO_Local (V : GL_Value)
      with Pre => Is_A_Function (V) or else Is_A_Global_Variable (V), Inline;
@@ -1374,7 +1416,21 @@ package GNATLLVM.GLValue is
 
    function Size_Const_Null return GL_Value is
      (Size_Const_Int (ULL (0)))
-     with Post => Present (Size_Const_Null'Result);
+     with Post => Is_Const_0 (Size_Const_Null'Result);
+
+   function Bitsize_Const_Int (N : Uint) return GL_Value is
+     (Const_Int (Bitsize_GL_Type, N))
+     with Pre  => Present (N), Post => Present (Bitsize_Const_Int'Result);
+
+   function Bitsize_Const_Int
+     (N : ULL; Sign_Extend : Boolean := False) return GL_Value
+   is
+     (Const_Int (Bitsize_GL_Type, N, Sign_Extend))
+     with Post => Present (Bitsize_Const_Int'Result);
+
+   function Bitsize_Const_Null return GL_Value is
+     (Bitsize_Const_Int (ULL (0)))
+     with Post => Is_Const_0 (Bitsize_Const_Null'Result);
 
    function Const_Int_32 (N : Uint) return GL_Value is
      (Const_Int (Int_32_GL_Type, N))
@@ -1388,7 +1444,7 @@ package GNATLLVM.GLValue is
 
    function Const_Null_32 return GL_Value is
      (Const_Int_32 (0))
-     with Post => Present (Const_Null_32'Result);
+     with Post => Is_Const_0 (Const_Null_32'Result);
 
    function Const_Int_64 (N : Uint) return GL_Value is
      (Const_Int (Int_64_GL_Type, N))
@@ -1402,7 +1458,7 @@ package GNATLLVM.GLValue is
 
    function Const_Null_64 return GL_Value is
      (Const_Int_64 (0))
-     with Post => Present (Const_Null_64'Result);
+     with Post => Is_Const_0 (Const_Null_64'Result);
 
    function Const_Real
      (V : GL_Value; F : Interfaces.C.double) return GL_Value
@@ -1473,18 +1529,45 @@ package GNATLLVM.GLValue is
    function Get_Type_Size (V : GL_Value) return ULL
      with Pre => Present (V), Inline;
 
-   function Get_Scalar_Bit_Size (V : GL_Value) return ULL
+   function Get_Type_Size (MD : MD_Type) return GL_Value is
+     (Bitsize_Const_Int (Get_Type_Size (MD)))
+     with Pre => Present (MD), Inline;
+
+   function Get_Type_Size_In_Bytes (V : GL_Value) return GL_Value
+     with Pre  => Present (V),
+          Post => Present (Get_Type_Size_In_Bytes'Result), Inline;
+
+   function Get_Type_Size_In_Bytes (V : GL_Value) return ULL
+     with Pre => Present (V), Inline;
+
+   function Get_Type_Size_In_Bytes (MD : MD_Type) return GL_Value is
+     (Size_Const_Int (Get_Type_Size_In_Bytes (MD)))
+     with Pre => Present (MD), Inline;
+
+   function Get_Scalar_Size (V : GL_Value) return Nat
      with Pre => Present (V), Inline;
 
    function Get_Type_Alignment
      (V : GL_Value; Use_Specified : Boolean := True) return Nat
      with Pre => Present (V), Inline;
+   function Get_Type_Alignment_In_Bytes
+     (V : GL_Value; Use_Specified : Boolean := True) return Nat
+     with Pre => Present (V);
 
    function Get_Type_Alignment
      (GT : GL_Type; Use_Specified : Boolean := True) return GL_Value
      with Pre  => Present (GT),
-          Post => Type_Of (Get_Type_Alignment'Result) = Size_MD,
+          Post => Type_Of (Get_Type_Alignment'Result) = Bitsize_MD,
           Inline;
+   function Get_Type_Alignment_In_Bytes
+     (GT : GL_Type; Use_Specified : Boolean := True) return GL_Value
+     with Pre  => Present (GT),
+          Post => Type_Of (Get_Type_Alignment_In_Bytes'Result) = Bitsize_MD;
+   --  Get the alignment, expressed either in bits or bytes. In both
+   --  cases, the type of the result is Bitsize_Type.
+
+   function GT_Check_Overflow (V : GL_Value) return Boolean
+     with Pre => Present (V), Inline;
 
    function Add_Function
      (Name       : String;
@@ -1559,12 +1642,6 @@ package GNATLLVM.GLValue is
      with Pre => Is_A_Function (V), Inline;
    --  Set the calling convention for a function
 
-   procedure Set_Absolute_Address (V : GL_Value; Addr : GL_Value)
-     with Pre => Tagged_Pointers
-                 and then Present (V)
-                 and then Is_Discrete_Type (Addr);
-   --  Place a global at a statically known constant address
-
    procedure Set_Global_Constant (V : GL_Value; B : Boolean := True)
      with Pre => Present (V), Inline;
 
@@ -1636,10 +1713,6 @@ package GNATLLVM.GLValue is
    procedure C_Set_Entity (V : GL_Value; E : Entity_Id)
      with Pre => Present (V) and then Present (E), Inline;
    --  Set the GNAT entity or type of V
-
-   procedure C_Set_Function (UID : Unique_Id; V : GL_Value)
-     with Pre => Present (V), Inline;
-   --  Set which function corresponds to UID
 
    procedure C_Set_Elab_Proc (V : GL_Value; For_Body : Boolean)
      with Pre => Present (V);

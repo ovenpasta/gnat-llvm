@@ -24,9 +24,10 @@ with Sinput;   use Sinput;
 with Stand;    use Stand;
 with Stringt;  use Stringt;
 
-with GNATLLVM.Codegen; use GNATLLVM.Codegen;
-with GNATLLVM.GLType;  use GNATLLVM.GLType;
-with GNATLLVM.Wrapper; use GNATLLVM.Wrapper;
+with GNATLLVM.Codegen;           use GNATLLVM.Codegen;
+with GNATLLVM.GLType;            use GNATLLVM.GLType;
+with GNATLLVM.Records.Field_Ref; use GNATLLVM.Records.Field_Ref;
+with GNATLLVM.Wrapper;           use GNATLLVM.Wrapper;
 
 package body GNATLLVM.Utils is
 
@@ -79,7 +80,8 @@ package body GNATLLVM.Utils is
    -- Decode_Range --
    ------------------
 
-   procedure Decode_Range (N : N_Is_Range_Id; Low, High : out Uint) is
+   procedure Decode_Range (N : N_Is_Range_Id; Low, High : out Uint;
+                           Allow_Decls : Boolean := not Decls_Only) is
    begin
       case Nkind (N) is
          when N_Entity_Name =>
@@ -88,7 +90,7 @@ package body GNATLLVM.Utils is
             --  at the range of the type, or a constant, in which case we
             --  look at the initializing expression.
 
-            if Is_Type (Entity (N)) and then not Decls_Only then
+            if Is_Type (Entity (N)) and then Allow_Decls then
                Decode_Range (Scalar_Range (Full_Etype (N)), Low, High);
             else
                Low  := Get_Uint_Value (N);
@@ -348,12 +350,11 @@ package body GNATLLVM.Utils is
             E := Entity (N);
             return Is_Object (E)
               and then (Is_Full_Access (E)
-                          or else Is_Full_Access (Full_Etype (E)));
+                        or else Is_Full_Access (Full_Etype (E)));
 
          when N_Selected_Component =>
-            E := Entity (Selector_Name (N));
-            return Is_Full_Access (E)
-              or else Is_Full_Access (Full_Etype (E));
+            E := Selector_Field (N);
+            return Is_Full_Access (E) or else Is_Full_Access (Full_Etype (E));
 
          when N_Indexed_Component | N_Explicit_Dereference =>
             return Is_Full_Access (Full_Etype (N));
@@ -418,7 +419,8 @@ package body GNATLLVM.Utils is
       --  all but the first character of the name, depending on whether
       --  the first character is a "*".
 
-      elsif Ekind (E) not in Formal_Kind and then No (Address_Clause (E))
+      elsif Ekind (E) not in Named_Kind | Formal_Kind
+        and then No (Address_Clause (E))
         and then Present (Interface_Name (E))
       then
          declare
@@ -652,30 +654,6 @@ package body GNATLLVM.Utils is
       end if;
 
    end Process_Pragmas;
-
-   --------------------------------
-   -- Enclosing_Subprogram_Scope --
-   --------------------------------
-
-   function Enclosing_Subprogram_Scope (E : Entity_Id) return Entity_Id is
-   begin
-      return S : Entity_Id := Scope (E) do
-         loop
-            exit when S = Standard_Standard
-              or else Ekind (S) in E_Function | E_Procedure;
-
-            if Is_Private_Type (S) then
-               S := Full_View (S);
-            else
-               S := Scope (S);
-            end if;
-         end loop;
-
-         if S = Standard_Standard then
-            S := Empty;
-         end if;
-      end return;
-   end Enclosing_Subprogram_Scope;
 
    -----------------
    -- Acting_Spec --

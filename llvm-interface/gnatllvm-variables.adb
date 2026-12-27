@@ -29,6 +29,8 @@ with Stand;       use Stand;
 with Stringt;     use Stringt;
 with Table;       use Table;
 
+with GNAT.HTable; use GNAT.HTable;
+
 with GNATLLVM.Aliasing;          use GNATLLVM.Aliasing;
 with GNATLLVM.Arrays;            use GNATLLVM.Arrays;
 with GNATLLVM.Blocks;            use GNATLLVM.Blocks;
@@ -122,16 +124,22 @@ package body GNATLLVM.Variables is
       Restrict_Types : Boolean;
    end record;
 
-   function Hash_No_Elab_Needed (EN : No_Elab_Needed_Key) return Hash_Type is
-     (Hash_Type'Mod (Integer (EN.N)));
+   function Hash (EN : No_Elab_Needed_Key) return Header_Num is
+     (Header_Num (Integer (EN.N) mod Header_Max));
 
-   package No_Elab_Needed_Map is new Ada.Containers.Hashed_Maps
-     (Key_Type        => No_Elab_Needed_Key,
-      Element_Type    => Boolean,
-      Hash            => Hash_No_Elab_Needed,
-      Equivalent_Keys => "=");
+   type No_Elab_Needed_Result is (Unknown, True, False);
+   function Present (R : No_Elab_Needed_Result) return Boolean is
+     (R /= Unknown);
+   function Value (R : No_Elab_Needed_Result) return Boolean is (R = True);
 
-   NE_Map : No_Elab_Needed_Map.Map;
+   package No_Elab_Needed_Map is new Simple_HTable
+     (Header_Num => Header_Num,
+      Key        => No_Elab_Needed_Key,
+      Element    => No_Elab_Needed_Result,
+      No_Element => Unknown,
+      Hash       => Hash,
+      Equal      => "=");
+
    --  Map to memoize Is_No_Elab_Needed
 
    function Find_Dup_Entry
@@ -203,11 +211,11 @@ package body GNATLLVM.Variables is
    --  Return True iff Convert_Constant can convert V to GT. If Not_Symbolic,
    --  the result must not be a symbolic constant
 
-   function Is_Entity_Static_Address
+   function Is_Entity_Static_Or_Address
      (E : Evaluable_Kind_Id; Not_Symbolic : Boolean := False) return Boolean;
-   --  Return True if E represents an address that can computed statically.
-   --  If Not_Symbolic is True, only return if this address is a constant
-   --  integer (rare).
+   --  Return True if E represents a constant or address that can be
+   --  computed statically.  If Not_Symbolic is True, only return True if
+   --  this address is a constant).
 
    function Is_No_Elab_Needed_Internal
      (N              : N_Subexpr_Id;
@@ -239,6 +247,11 @@ package body GNATLLVM.Variables is
    --  result and any emitted code. F is a function to be applied to the
    --  result of Emit_Expression before discarding it and its return is the
    --  return of this function.
+   function Test_Emit_For_Convert
+     (N : N_Subexpr_Id; GT : GL_Type) return Boolean;
+   --  Emit N using Emit_Expression, but ignore overflows and discard the
+   --  result and any emitted code. See if the result is an aggregate
+   --  constant that can be converted to GT. Return whether it can or not.
 
    function Is_Static_Location (N : N_Subexpr_Id) return Boolean;
    --  Return True if N represent an object with constant address
@@ -249,7 +262,13 @@ package body GNATLLVM.Variables is
    function Initialized_Value (E : Evaluable_Kind_Id) return Opt_N_Subexpr_Id;
    --  If E is an E_Constant that has an initializing expression, return it
 
-   Const_Map : Value_Value_Map_P.Map;
+   package Const_Map is new Simple_HTable
+     (Header_Num => Header_Num,
+      Key        => Value_T,
+      Element    => Value_T,
+      No_Element => No_Value_T,
+      Hash       => Hash,
+      Equal      => "=");
    --  Map the Value_T for a constant to the Value_T for the global
    --  variable containing that constant. We do this at the Value_T level
    --  rather than the GL_Value level because we may want to interpret the
@@ -310,7 +329,7 @@ package body GNATLLVM.Variables is
       --  Don't even to search if this doesn't have a global name
 
       if not Has_Global_Name (E) then
-         return Empty_Global_Dup_Value_Id;
+         return No_Global_Dup_Value_Id;
       end if;
 
       for J in 1 .. Global_Dup.Last loop
@@ -319,7 +338,7 @@ package body GNATLLVM.Variables is
          end if;
       end loop;
 
-      return Empty_Global_Dup_Value_Id;
+      return No_Global_Dup_Value_Id;
    end Find_Dup_Entry;
 
    --------------------
@@ -334,7 +353,7 @@ package body GNATLLVM.Variables is
          end if;
       end loop;
 
-      return Empty_Global_Dup_Value_Id;
+      return No_Global_Dup_Value_Id;
    end Find_Dup_Entry;
 
    --------------------------
@@ -417,7 +436,7 @@ package body GNATLLVM.Variables is
    begin
       Start_String;
       Store_String_Chars (S);
-      Interface_Names.Append ((End_String, Empty, Empty_Global_Dup_Value_Id));
+      Interface_Names.Append ((End_String, Empty, No_Global_Dup_Value_Id));
    end Register_Global_Name;
 
    -----------------------------------
@@ -507,7 +526,7 @@ package body GNATLLVM.Variables is
                end if;
             end loop;
 
-            Interface_Names.Append ((This_Str, N, Empty_Global_Dup_Value_Id));
+            Interface_Names.Append ((This_Str, N, No_Global_Dup_Value_Id));
          end if;
 
          return OK;
@@ -554,6 +573,42 @@ package body GNATLLVM.Variables is
       return Result;
    end Test_Emit;
 
+   ---------------------------
+   -- Test_Emit_For_Convert --
+   ---------------------------
+
+   function Test_Emit_For_Convert
+     (N : N_Subexpr_Id; GT : GL_Type) return Boolean
+   is
+      Save_Fn  : constant GL_Value   := Current_Func;
+      Position : constant Position_T :=
+        (if   Present (Current_Func) then Get_Current_Position
+         else No_Position_T);
+      Result   : Boolean;
+
+   begin
+      --  Create a new function and add it to the current module (so we can
+      --  delete it) by setting Is_Builtin to be True. Then create a new
+      --  basic block, position to it, emit the code, perform the test, and
+      --  pop back to the previous state.
+
+      Current_Func :=
+        Add_Function ("__dummy", Fn_Ty ((1 .. 0 => <>), Void_Ty),
+                      Void_GL_Type, Is_Builtin => True);
+      Position_Builder_At_End (Create_Basic_Block ("entry"));
+      Push_Suppress_Overflow;
+      Result := Can_Convert_Aggregate_Constant (Emit_Expression (N), GT);
+      Pop_Suppress_Overflow;
+      Delete_Function (+Current_Func);
+      Current_Func := Save_Fn;
+
+      if Present (Position) then
+         Set_Current_Position (Position);
+      end if;
+
+      return Result;
+   end Test_Emit_For_Convert;
+
    ------------------------
    -- Is_Static_Location --
    ------------------------
@@ -566,7 +621,7 @@ package body GNATLLVM.Variables is
 
          when N_Selected_Component =>
             return Is_Static_Location (Prefix (N))
-              and then not Is_Bitfield_By_Rep (Entity (Selector_Name (N)));
+              and then not Is_Bitfield_By_Rep (Selector_Field (N));
 
          when N_Unchecked_Type_Conversion
             | N_Type_Conversion
@@ -642,7 +697,7 @@ package body GNATLLVM.Variables is
          --  static location.
 
          when N_Explicit_Dereference =>
-            return Is_Static_Address (Prefix (N));
+            return Is_Static_Or_Address (Prefix (N));
 
          when others =>
             return False;
@@ -682,7 +737,7 @@ package body GNATLLVM.Variables is
       --  If we have an address clause, see if the address is static
 
       elsif Present (Address_Clause (E)) then
-         return Is_Static_Address (Expression (Address_Clause (E)));
+         return Is_Static_Or_Address (Expression (Address_Clause (E)));
 
       --  If it's a subprogram with no activation record, it's always at a
       --  static location.
@@ -703,18 +758,18 @@ package body GNATLLVM.Variables is
 
    end Is_Entity_Static_Location;
 
-   -----------------------
-   -- Is_Static_Address --
-   -----------------------
+   --------------------------
+   -- Is_Static_Or_Address --
+   --------------------------
 
-   function Is_Static_Address
+   function Is_Static_Or_Address
      (N : N_Subexpr_Id; Not_Symbolic : Boolean := False) return Boolean is
    begin
       case Nkind (N) is
          when N_Unchecked_Type_Conversion
             | N_Type_Conversion
             | N_Qualified_Expression =>
-            return Is_Static_Address (Expression (N), Not_Symbolic);
+            return Is_Static_Or_Address (Expression (N), Not_Symbolic);
 
          when N_Attribute_Reference =>
             return not Not_Symbolic
@@ -726,15 +781,14 @@ package body GNATLLVM.Variables is
 
          when N_Entity_Name =>
             return not Not_Symbolic
-              and then Is_Entity_Static_Address (Entity (N));
+              and then Is_Entity_Static_Or_Address (Entity (N));
 
          when others =>
             return Compile_Time_Known_Value (N)
               and then (not Not_Symbolic
-                          or else Test_Emit (N, Is_A_Constant_Int'Access)
-                          or else Test_Emit (N, Is_A_Constant_FP'Access));
+                        or else Test_Emit (N, Is_A_Constant_Int_Or_FP'Access));
       end case;
-   end Is_Static_Address;
+   end Is_Static_Or_Address;
 
    --------------------
    -- Static_Address --
@@ -765,18 +819,18 @@ package body GNATLLVM.Variables is
       end case;
    end Static_Address;
 
-   ------------------------------
-   -- Is_Entity_Static_Address --
-   ------------------------------
+   ---------------------------------
+   -- Is_Entity_Static_Or_Address --
+   ---------------------------------
 
-   function Is_Entity_Static_Address
+   function Is_Entity_Static_Or_Address
      (E : Evaluable_Kind_Id; Not_Symbolic : Boolean := False) return Boolean
    is
       CV : constant Opt_N_Subexpr_Id := Initialized_Value (E);
    begin
-      return Present (CV) and then Is_Static_Address (CV, Not_Symbolic);
+      return Present (CV) and then Is_Static_Or_Address (CV, Not_Symbolic);
 
-   end Is_Entity_Static_Address;
+   end Is_Entity_Static_Or_Address;
 
    -----------------------
    -- Initialized_Value --
@@ -853,20 +907,22 @@ package body GNATLLVM.Variables is
       Not_Symbolic   : Boolean := False;
       Restrict_Types : Boolean := False) return Boolean
    is
-      Key    : constant No_Elab_Needed_Key :=
+      Key    : constant No_Elab_Needed_Key        :=
         (N, Not_Symbolic, Restrict_Types);
+      Map_Result : constant No_Elab_Needed_Result :=
+        No_Elab_Needed_Map.Get (Key);
       Result : Boolean;
 
    begin
       --  If we've computed this before, return that value. Otherwise,
       --  compute it and save for possible later use.
 
-      if NE_Map.Contains (Key) then
-         return NE_Map.Element (Key);
+      if Present (Map_Result) then
+         return Value (Map_Result);
       else
          Result :=
            Is_No_Elab_Needed_Internal (N, Not_Symbolic, Restrict_Types);
-         NE_Map.Insert (Key, Result);
+         No_Elab_Needed_Map.Set (Key, (if Result then True else False));
          return Result;
       end if;
    end Is_No_Elab_Needed;
@@ -941,7 +997,7 @@ package body GNATLLVM.Variables is
                   if Ekind (F) /= E_Discriminant
                     or else not Is_Unchecked_Union (Full_Scope (F))
                   then
-                     Discard (Type_Of (Full_Scope (F)));
+                     Elaborate_Scope (F);
                      F := Find_Matching_Field (Full_Scope (F), F);
                      exit when not Box_Present (Expr)
                        and then (not Is_No_Elab_For_Convert (Expression (Expr),
@@ -985,12 +1041,8 @@ package body GNATLLVM.Variables is
                                              Restrict_Types => Our_RT)
               --  If either side needs an elab proc, we do
 
-              or else (Tagged_Pointers and then Is_Address (GT))
-              --  If this is arithmetic on tagged pointers, we need an elab
-              --  proc to create a valid pointer result.
-
               or else (Do_Overflow_Check (N)
-                         and then Test_Emit (N, Overflowed'Access))
+                      and then Test_Emit (N, Overflowed'Access))
               --  If we're to check for overflow, this needs an elab proc
               --  if the operation overflows.
 
@@ -1010,7 +1062,7 @@ package body GNATLLVM.Variables is
             return Is_No_Elab_Needed (Right_Opnd (N), Not_Symbolic,
                                       Restrict_Types)
               and then (not Do_Overflow_Check (N)
-                         or else not Test_Emit (N, Overflowed'Access));
+                        or else not Test_Emit (N, Overflowed'Access));
 
          when N_Unchecked_Type_Conversion
             | N_Type_Conversion
@@ -1021,18 +1073,17 @@ package body GNATLLVM.Variables is
               --  Operand must not need elaboration
 
               and then (not Is_Scalar_Type (GT)
-                          or else Type_Of (GT) = Address_MD
-                          or else Test_Emit (Expression (N),
-                                             Is_A_Constant_Int'Access)
-                          or else Test_Emit (Expression (N),
-                                             Is_A_Constant_FP'Access))
+                        or else Type_Of (GT) = Address_MD
+                        or else Test_Emit (Expression (N),
+                                           Is_A_Constant_Int_Or_FP'Access)
+                        or else Test_Emit_For_Convert (Expression (N), GT))
 
               --  If converting to a scalar type other than Size_Type,
               --  we can't have a relocatable expression.
 
               and then (Nkind (N) /= N_Type_Conversion
-                          or else not Do_Overflow_Check (N)
-                          or else not Test_Emit (N, Overflowed'Access));
+                        or else not Do_Overflow_Check (N)
+                        or else not Test_Emit (N, Overflowed'Access));
             --  If testing for overflow, must not overflow
 
          when N_Attribute_Reference =>
@@ -1083,7 +1134,7 @@ package body GNATLLVM.Variables is
                   | Attribute_Unrestricted_Access | Attribute_Address
                   | Attribute_Code_Address | Attribute_Pool_Address =>
 
-                  return Is_Static_Address (N, Not_Symbolic);
+                  return Is_Static_Or_Address (N, Not_Symbolic);
 
                when Attribute_Passed_By_Reference
                   | Attribute_Mechanism_Code | Attribute_Null_Parameter =>
@@ -1114,12 +1165,23 @@ package body GNATLLVM.Variables is
             return Is_No_Elab_For_Convert_Entity (Entity (N), GT, Not_Symbolic,
                                                   Restrict_Types);
 
-         when N_Selected_Component =>
+         --  For a field reference, the prefix must not need elaboration,
+         --  the field must be of a native type, and the field must not
+         --  be a bitfield of an aggregate type. The latter is because that
+         --  will need to be handled via pointer punning, which we can't
+         --  do statically.
 
-            return not Is_Nonnative_Type (Full_GL_Type (Entity
-                                                          (Selector_Name (N))))
-              and then Is_No_Elab_Needed (Prefix (N), Not_Symbolic,
-                                          Restrict_Types);
+         when N_Selected_Component =>
+            declare
+               F    : constant Record_Field_Kind_Id := Selector_Field (N);
+               F_GT : constant GL_Type              := Full_GL_Type (F);
+            begin
+               return not Is_Nonnative_Type (F_GT)
+                 and then not (Is_Bitfield (F)
+                               and then Is_Aggregate_Type (F_GT))
+                 and then Is_No_Elab_Needed (Prefix (N), Not_Symbolic,
+                                             Restrict_Types);
+            end;
 
          --  If this is extracting constant offsets from something that we
          --  can elaborate statically, we can elaborate this statically.
@@ -1151,7 +1213,7 @@ package body GNATLLVM.Variables is
             --  An address that we can evaluate or other compile time
             --  known value, we don't need any elaboration.
 
-            return Is_Static_Address (N, Not_Symbolic);
+            return Is_Static_Or_Address (N, Not_Symbolic);
       end case;
 
    end Is_No_Elab_Needed_Internal;
@@ -1237,7 +1299,7 @@ package body GNATLLVM.Variables is
                Our_NS := True;
                Our_RT := True;
 
-               if Get_Type_Size (GT) >= To_Bits (1024) then
+               if Get_Type_Size_In_Bytes (GT) >= Max_Aggr_Const_Bytes then
                   return False;
                end if;
             end if;
@@ -1295,7 +1357,7 @@ package body GNATLLVM.Variables is
                Our_NS := True;
                Our_RT := True;
 
-               if Get_Type_Size (GT) >= To_Bits (1024) then
+               if Get_Type_Size_In_Bytes (GT) >= Max_Aggr_Const_Bytes then
                   return False;
                end if;
             end if;
@@ -1384,7 +1446,7 @@ package body GNATLLVM.Variables is
 
          if not Alloca_Smaller_Than (T, Elts, Min_Lifetime_Size) then
             declare
-               T_Size     : constant ULL := Get_Type_Size (T);
+               T_Size     : constant ULL := Get_Type_Size_In_Bytes (T);
                Num_Elts   : constant ULL :=
                  (if Present (Elts) then +Elts else 1);
                Alloc_Size : constant ULL := T_Size * Num_Elts;
@@ -1681,7 +1743,7 @@ package body GNATLLVM.Variables is
 
       return (if    not Emit_C and then Is_Zero_Size (GT)
                     and then not Is_Constr_Array_Subt_With_Bounds (GT)
-              then Make_GT_Alternative (GT, Empty, +BPU, No_Uint)
+              then Make_GT_Alternative (GT, Size => +BPU)
               else GT);
    end Variable_Alloc_GL_Type;
 
@@ -1717,19 +1779,20 @@ package body GNATLLVM.Variables is
       --  If we're generating C and the current function is inline, we need
       --  to make this a global.
 
-      if not Const_Map.Contains (+In_V) then
-         Out_Val := Add_Global  (Module, Type_Of (+In_V),
-                                 Globalize_Name ("for.ref"));
-         Set_Initializer        (Out_Val, +In_V);
-         Set_Global_Constant    (Out_Val, True);
-         Set_Unnamed_Addr       (Out_Val, True);
-         Const_Map.Insert       (+In_V,  Out_Val);
+      Out_Val := Const_Map.Get (+In_V);
+
+      if No (Out_Val) then
+         Out_Val := Add_Global (Module, Type_Of (+In_V),
+                                Globalize_Name ("for.ref"));
+         Set_Initializer       (Out_Val, +In_V);
+         Set_Global_Constant   (Out_Val, True);
+         Set_Unnamed_Addr      (Out_Val, True);
+         Const_Map.Set         (+In_V,  Out_Val);
 
          if not Globalize then
             Set_Linkage         (Out_Val, Private_Linkage);
          end if;
       else
-         Out_Val := Const_Map.Element (+In_V);
          if Globalize then
             Set_Linkage (Out_Val, External_Linkage);
          end if;
@@ -1758,7 +1821,7 @@ package body GNATLLVM.Variables is
       Addr_Expr       : constant Opt_N_Subexpr_Id :=
         (if Has_Addr then Expression (Address_Clause (E)) else Empty);
       Has_Static_Addr : constant Boolean          :=
-        Has_Addr and then Is_Static_Address (Addr_Expr);
+        Has_Addr and then Is_Static_Or_Address (Addr_Expr);
       Nonnative       : constant Boolean          := Is_Nonnative_Type (GT);
       Needs_Alloc     : constant Boolean          :=
         not Has_Addr and then Nonnative;
@@ -1868,11 +1931,7 @@ package body GNATLLVM.Variables is
          --  declaring it. If not, this will generate an undefined external
          --  when linking.
 
-         if Tagged_Pointers and then Has_Static_Addr then
-            Set_Absolute_Address
-              (LLVM_Var, Static_Address (Addr_Expr));
-            Set_Linkage (LLVM_Var, External_Linkage);
-         elsif not Is_Public (E) and then not Is_Imported (E) then
+         if not Is_Public (E) and then not Is_Imported (E) then
             pragma Assert (Definition);
             Set_Linkage (LLVM_Var, Internal_Linkage);
          elsif Is_Link_Once (E) and then not Is_Imported (E) then
@@ -1884,7 +1943,7 @@ package body GNATLLVM.Variables is
          Process_Pragmas      (E, LLVM_Var);
          Initialize_TBAA      (LLVM_Var, Kind_From_Decl (E));
 
-         if not Tagged_Pointers or else not Has_Static_Addr then
+         if not Has_Static_Addr then
             if not Is_Ref then
                Set_Alignment (LLVM_Var, Set_Object_Align (LLVM_Var, GT, E));
             else
@@ -1899,8 +1958,21 @@ package body GNATLLVM.Variables is
             --  rejects it at link time. Where there are no copy relocations
             --  at all (Android), this also holds for an Ada variable of
             --  another unit, which may be in a shared library (libgnat).
+            --
+            --  On Windows (which means MinGW for us), don't set the dso_local
+            --  attribute for variables which we don't define. They could come
+            --  from a different DLL via MinGW's auto-import feature (which
+            --  replaces explicit dllimport declarations); the relocations
+            --  emitted for dso_local variables are too narrow in this case.
+            --
+            --  Don't set it for weak external variables either, as for
+            --  subprograms. In PIC and PIE code, a dso_local variable is
+            --  accessed PC-relatively, which cannot give a null address
+            --  when the symbol stays undefined.
 
             if not DSO_Preemptable
+              and then Get_Linkage (LLVM_Var) /= External_Weak_Linkage
+              and then (not Is_Windows_Target or else Definition)
               and then (not Is_Imported (E)
                           or else Reloc_Mode in Reloc_Static | Reloc_Default)
               and then (Definition
@@ -1977,7 +2049,7 @@ package body GNATLLVM.Variables is
       --  True if variable is not defined in this unit
 
       Has_Static_Addr : constant Boolean                    :=
-        Has_Addr and then Is_Static_Address (Addr_Expr);
+        Has_Addr and then Is_Static_Or_Address (Addr_Expr);
       --  True if variable has an address clause that's static
 
       Needs_Alloc     : constant Boolean                    :=
@@ -2048,6 +2120,7 @@ package body GNATLLVM.Variables is
       --  Nothing to do if this is a debug renaming type
 
       if Full_Etype (GT) = Standard_Debug_Renaming_Type then
+         Create_Renaming_Debug_Data (E, GT);
          return;
 
       --  If we're just elaborating decls, just set the variable to be
@@ -2179,14 +2252,9 @@ package body GNATLLVM.Variables is
          pragma Assert (not In_Elab_Proc or else Is_Statically_Allocated (E));
 
          --  If we have a static address clause, we can convert it to a
-         --  pointer to us and use that as our variable, except if we have
-         --  tagged pointers, because then we can't create valid pointers
-         --  out of thin air.
+         --  pointer to us and use that as our variable.
 
-         if Has_Static_Addr
-           and then (not Tagged_Pointers or else
-                     not Compile_Time_Known_Value (Addr_Expr))
-         then
+         if Has_Static_Addr then
             LLVM_Var :=
               Int_To_Ref ((if   Present (Addr) then Addr
                            else Emit_Expression (Addr_Expr)),
@@ -2203,11 +2271,9 @@ package body GNATLLVM.Variables is
             --  have a non-static address expression, add it to the elab
             --  proc if at library level.
 
-            LLVM_Var := Make_Global_Variable (E, GT, True);
+            LLVM_Var := Make_Global_Variable (E, GT, not Is_External);
 
-            if Tagged_Pointers and then Has_Static_Addr then
-               Set_Init := True;
-            elsif Library_Level and then Has_Addr then
+            if Library_Level and then Has_Addr then
                Add_To_Elab_Proc (N);
             end if;
          end if;
@@ -2367,6 +2433,8 @@ package body GNATLLVM.Variables is
       elsif Has_Addr then
          LLVM_Var := Addr;
          Initialize_Alignment (LLVM_Var);
+         Mark_Volatile (LLVM_Var, Is_Volatile);
+         Mark_Atomic   (LLVM_Var, Is_Atomic (E) or else Is_Atomic (GT));
 
       --  If this is a true constant, we can just use the expression that
       --  computed the constant as the value, once converted to the proper
@@ -2474,7 +2542,7 @@ package body GNATLLVM.Variables is
             Create_Invariant_Start (LLVM_Var,
                                     (if   Is_Dynamic_Size (Alloc_GT)
                                      then No_GL_Value
-                                     else Get_Type_Size (Alloc_GT)));
+                                     else Get_Type_Size_In_Bytes (Alloc_GT)));
          end if;
       end if;
 
@@ -2483,7 +2551,7 @@ package body GNATLLVM.Variables is
 
       if Relationship (LLVM_Var) = Thin_Pointer and then not Library_Level then
          Create_Invariant_Start (Get (LLVM_Var, Reference_To_Bounds),
-                                 Get_Bound_Size (GT));
+                                 Get_Bound_Size_In_Bytes (GT));
 
       --  If this is a constrained record, the discriminant values are
       --  invariant once we've set them. If this is a constant, we'll
@@ -2501,7 +2569,8 @@ package body GNATLLVM.Variables is
                if not Is_Bitfield (Ancestor_Field (Disc)) then
                   Create_Invariant_Start
                     (Record_Field_Offset (LLVM_Var, Disc),
-                     Get_Type_Size (Field_Type (Ancestor_Field (Disc))));
+                     Get_Type_Size_In_Bytes
+                       (Field_Type (Ancestor_Field (Disc))));
                end if;
 
                Next_Stored_Discriminant (Disc);
@@ -2543,7 +2612,12 @@ package body GNATLLVM.Variables is
 
       --  Generate debug information
 
-      Create_Local_Variable_Debug_Data (E, LLVM_Var);
+      if Is_A_Global_Variable (LLVM_Var)
+      then
+         Create_Global_Variable_Debug_Data (E, LLVM_Var);
+      else
+         Create_Local_Variable_Debug_Data (E, LLVM_Var);
+      end if;
 
    end Emit_Declaration;
 
@@ -2617,7 +2691,7 @@ package body GNATLLVM.Variables is
          LLVM_Var := Convert_Ref (Emit_LValue (Name (N)), GT);
          Set_Value (E, LLVM_Var);
          C_Set_Entity  (LLVM_Var, E);
-         if Library_Level then
+         if Is_Static_Location (Name (N)) then
             Create_Global_Variable_Debug_Data (E, LLVM_Var);
          else
             Create_Local_Variable_Debug_Data (E, LLVM_Var);

@@ -66,6 +66,22 @@ package body GNATLLVM.Conversions is
    --  Convert V, a constant, to T. This version only works if one side
    --  is an array of bytes.
 
+   function Get_Value_Size (GT : GL_Type) return ULL is
+     ((if   Is_Scalar_Type (GT) then ULL (Get_Scalar_Size (GT))
+       else Get_Type_Size (GT)))
+     with Pre => Present (GT);
+   function Get_Value_Size (MD : MD_Type) return ULL is
+     ((if   Is_Integer (MD) or else Is_Float (MD)
+       then ULL (Get_Scalar_Size (MD)) else Get_Type_Size (MD)))
+     with Pre => Present (MD);
+   function Get_Value_Size (V : GL_Value) return ULL is
+     ((if   Is_Scalar_Type (Related_Type (V))
+       then ULL (Get_Scalar_Size (Related_Type (V)))
+       else Get_Type_Size (Related_Type (V), V)))
+   with Pre => Present (V);
+   --  Get the precision of a type. For scalars, this is the number of bits
+   --  of the value. Otherwise, it's the size in bits.
+
    -----------------------------------------------
    -- Are_Arrays_With_Different_Index_Types --
    -----------------------------------------------
@@ -162,8 +178,7 @@ package body GNATLLVM.Conversions is
       --  If GT is narrower than BT, use its signedness, otherwise use BT's
 
       else
-         return (if   ULL'(Get_Type_Size (Type_Of (GT))) <
-                      ULL'(Get_Type_Size (Type_Of (BT)))
+         return (if   ULL'(Get_Type_Size (GT)) < Get_Type_Size (BT)
                  then Is_Unsigned_Type (GT) else Is_Unsigned_Type (BT));
       end if;
 
@@ -339,9 +354,17 @@ package body GNATLLVM.Conversions is
             Sloc (Error_N));
       end if;
 
-      --  If our type is already what's needed, we're done
+      --  If our type is already what's needed, we're done. For an
+      --  unchecked conversion we still need to honor the promise that
+      --  the alignment is at least that of the type, because the source
+      --  expression may have a smaller tracked alignment (e.g. a
+      --  reference coming from a System.Address-like dereference).
 
       if In_GT = GT then
+         if Is_Unchecked then
+            Initialize_Alignment (Result);
+         end if;
+
          return Result;
 
       --  If we're converting to an elementary type and need an overflow
@@ -407,8 +430,7 @@ package body GNATLLVM.Conversions is
                      and then Is_Discrete_Or_Fixed_Point_Type (In_GT))
                   or else (Is_Discrete_Or_Fixed_Point_Type (GT)
                              and then Is_Floating_Point_Type (In_GT)))
-        and then ULL'(Get_Type_Size (Type_Of (GT))) =
-                 ULL'(Get_Type_Size (Type_Of (In_GT)))
+        and then Get_Scalar_Size (GT) = Get_Scalar_Size (In_GT)
         and then Get_Type_Kind (GT) /= X86_FP80_Type_Kind
         and then Get_Type_Kind (In_GT) /= X86_FP80_Type_Kind
       then
@@ -512,7 +534,7 @@ package body GNATLLVM.Conversions is
          elsif Is_Integer_Type (GT) and then Is_Zero_Size (Result) then
             Result := Emit_Undef (GT);
 
-         --  If the result type is an integer and is wider than our
+         --  If the output type is an integer and is wider than our
          --  input width, we need to do an integer load of exactly the
          --  width of the input so we don't overrun memory and to avoid
          --  any endianness issues. But don't get confused by fat pointers
@@ -521,18 +543,17 @@ package body GNATLLVM.Conversions is
          elsif Is_Integer_Type (GT)
            and then Relationship (Result) /= Fat_Pointer
            and then not Is_Nonnative_Type (Result)
-           and then Get_Scalar_Bit_Size (GT) >
-                    Get_Scalar_Bit_Size (Data_Type_Of (Result))
+           and then Get_Value_Size (GT) >
+                    Get_Value_Size (Data_Type_Of (Result))
          then
             declare
                MD : constant MD_Type :=
-                 Int_Ty (Nat (Get_Scalar_Bit_Size (Data_Type_Of (Result))));
+                 Int_Ty (Get_Type_Size (Data_Type_Of (Result)));
 
             begin
-               Result := Ptr_To_Relationship
-                 (Get (Result, Any_Reference), Pointer_Type (MD),
-                  Reference_To_Unknown);
-               Set_Unknown_MD (Result, MD);
+               Result := G_Is_Relationship (Get (Result, Any_Reference),
+                                            GT, Reference_To_Unknown,
+                                            Unknown_MD => MD);
                Result := Load (Result);
                Result := GM (+Result, GT, MD, GV => Result);
                if Is_Unsigned_Type (GT) then
@@ -626,26 +647,27 @@ package body GNATLLVM.Conversions is
                                  or else Is_Biased_GL_Type (Related_Type (V)));
       Prim_GT     : constant GL_Type  :=
         (if Is_Unc_Bias then GT else Primitive_GL_Type (GT));
-      Src_Access  : constant Boolean  := Is_Access_Type (V);
-      Dest_Access : constant Boolean  := Is_Access_Type (Prim_GT);
-      Src_FP      : constant Boolean  := Is_Floating_Point_Type (V);
-      Dest_FP     : constant Boolean  := Is_Floating_Point_Type (Prim_GT);
       No_Padding  : constant Boolean  :=
-        not (Has_Padding (V) and then (Src_FP or else Is_Integer_Type (V)));
+        not (Has_Padding (V) and then (Is_Floating_Point_Type (V)
+                                       or else Is_Integer_Type (V)));
       In_V        : constant GL_Value :=
         (if   (Is_Unchecked and then No_Padding) or else Related_Type (V) = GT
          then V
          else To_Primitive (V));
       In_GT       : constant GL_Type  := Related_Type (In_V);
+      Src_Access  : constant Boolean  := Is_Access_Type (In_GT);
+      Dest_Access : constant Boolean  := Is_Access_Type (Prim_GT);
+      Src_Int     : constant Boolean  := Is_Integer (Type_Of (In_GT));
+      Dest_Int    : constant Boolean  := Is_Integer (Type_Of (Prim_GT));
+      Src_FP      : constant Boolean  := Is_Floating_Point_Type (In_GT);
+      Dest_FP     : constant Boolean  := Is_Floating_Point_Type (Prim_GT);
       In_Overflow : constant Boolean  := Overflowed (V);
-      Value       : GL_Value          := In_V;
       Src_Uns     : constant Boolean  := Is_Unsigned_For_Convert (In_GT);
       Dest_Uns    : constant Boolean  := Is_Unsigned_For_Convert (Prim_GT);
-      Src_Size    : constant Nat      :=
-        Nat (ULL'(Get_Scalar_Bit_Size (In_V)));
-      Dest_Size   : constant Nat      :=
-        Nat (ULL'(Get_Scalar_Bit_Size (Prim_GT)));
+      Src_Size    : constant ULL      := Get_Value_Size (In_V);
+      Dest_Size   : constant ULL      := Get_Value_Size (Prim_GT);
       Is_Trunc    : constant Boolean  := Dest_Size < Src_Size;
+      Value       : GL_Value          := In_V;
       Subp        : Cvtf              := null;
 
    begin
@@ -659,21 +681,28 @@ package body GNATLLVM.Conversions is
       elsif In_GT = GT then
          return In_V;
 
-      --  If the value is already of the desired LLVM type, we're done
-      --  unless one type is biased or if we're converting an unsigned
-      --  constant to signed and the result will be negative or if this is
-      --  an unchecked (but not non-truncating) conversion.
+      --  If the value is already of the desired type, we're done unless
+      --  one type is biased or if we're converting an unsigned constant to
+      --  signed and the result will be negative or if this is an unchecked
+      --  (but not non-truncating) conversion to an integral type. We need
+      --  to do this test with LLVM types because that's what determines
+      --  whether we need to generate any conversion instructions: two
+      --  different MD_Types may have different signedness, but converting
+      --  between them doesn't generate any code.
 
       elsif Type_T'(+Type_Of (In_V)) = +Type_Of (GT)
         and then not Is_Biased_GL_Type (In_V)
         and then not Is_Biased_GL_Type (GT)
-        and then not (Is_Unchecked and then not No_Truncation)
+        and then not (Is_Unchecked and then Src_Int and then not No_Truncation)
       then
          return Mark_Overflowed (G_Is (In_V, GT),
                                  (not Dest_Uns and then Src_Uns
-                                   and then Is_A_Constant_Int (In_V)
-                                   and then +In_V < LLI (0))
-                                  or else In_Overflow);
+                                  and then GT_Check_Overflow (GT)
+                                  and then Is_A_Constant_Int (In_V)
+                                  and then I_Cmp (Int_SLT, In_V,
+                                                  Const_Null (In_GT)) =
+                                             Const_True)
+                                 or else In_Overflow);
 
       --  If we're converting between two GL_Types corresponding to the same
       --  GNAT type, convert to the primitive type and the to the desired
@@ -686,60 +715,15 @@ package body GNATLLVM.Conversions is
       --  If converting pointer to/from integer, copy the bits using the
       --  appropriate instruction.
 
-      elsif not Tagged_Pointers and then Dest_Access
-        and then Is_Integer_Type (In_V)
-      then
+      elsif Dest_Access and then Src_Int then
          Subp := Int_To_Ptr'Access;
-      elsif not Tagged_Pointers and then Is_Integer_Type (GT)
-        and then Src_Access
-      then
+      elsif Src_Access and then Dest_Int then
          Subp := Ptr_To_Int'Access;
 
       --  For pointer to pointer, call our helper
 
       elsif Src_Access and then Dest_Access then
          return Convert_To_Access (Value, GT, Is_Unchecked => Is_Unchecked);
-
-      --  With tagged pointers, we store addresses as LLVM pointers; when
-      --  converting between different address types, we therefore don't do
-      --  anything beyond changing the Ada type.
-
-      elsif Tagged_Pointers and then Is_Address (In_V) and then Is_Address (GT)
-      then
-         return G_Is (In_V, GT);
-
-      --  Conversions from integer to tagged-pointer address yield a result
-      --  derived from the null pointer; it can't be dereferenced, but it
-      --  can be combined with valid pointers, inheriting tags.
-
-      elsif Tagged_Pointers and then Is_Integer_Type (In_V)
-        and then (Dest_Access or else Is_Address (GT))
-      then
-         Subp := Null_Derived_Ptr'Access;
-
-      --  Conversely, when converting tagged-pointer addresses to integers,
-      --  we need to extract the pointer's address. Afterwards, we may need
-      --  to truncate or zero-extend the resulting integer.
-
-      elsif Tagged_Pointers and then (Src_Access or else Is_Address (In_V))
-        and then Is_Integer_Type (GT)
-      then
-         Value := Get_Pointer_Address (Value);
-
-         declare
-            Addr_GT   : constant GL_Type := Related_Type (Value);
-            Addr_Size : constant Nat     :=
-              Nat (ULL'(Get_Scalar_Bit_Size (Addr_GT)));
-
-         begin
-            if GT = Addr_GT then
-               return Value;
-            else
-               Subp :=
-                 (if   Dest_Size < Addr_Size then Trunc'Access
-                  else Z_Ext'Access);
-            end if;
-         end;
 
       --  Having dealt with pointers, we have four cases: FP to FP, FP to
       --  Int, Int to FP, and Int to Int. We already know that this isn't
@@ -804,11 +788,17 @@ package body GNATLLVM.Conversions is
       --  overflowing (which only happens for FP to int). Be consistent
       --  with the rest of our infrastructure in that case and mark it as
       --  overflowed. Then all that's left to do is deal with
-      --  non-primitive types and generate the IR instruction.
+      --  non-primitive types and generate the IR instruction. But be sure
+      --  that we don't clear an overflow check flag when we convert to
+      --  the primitive type.
 
-      return Result : GL_Value := Subp (Value, Prim_GT) do
-         Result := Mark_Overflowed
-            (Result, Is_Undef (Result) or else In_Overflow);
+      return Result : GL_Value :=
+        Subp (Value, Make_GT_Alternative (Prim_GT,
+                                          Check_Overflow =>
+                                            GT_Check_Overflow (GT))) do
+         Result := G_Is (Mark_Overflowed
+                           (Result, Is_Undef (Result) or else In_Overflow),
+                         Prim_GT);
 
          if Related_Type (Result) /= GT then
             Result := From_Primitive (Result, GT);
@@ -851,7 +841,7 @@ package body GNATLLVM.Conversions is
       if In_R = Reference_To_Subprogram
         and then Ekind (GT) = E_Access_Subprogram_Type
       then
-         Result := Get (Ptr_To_Relationship (As_Ref, DT, Reference), R);
+         Result := Get (G_Is_Relationship (As_Ref, DT, Reference), R);
 
       --  If we have an unchecked conversion to a fat pointer, we can have
       --  all sorts of weird stuff as input. In that case, we want to do
@@ -869,9 +859,9 @@ package body GNATLLVM.Conversions is
          Result := Get_Undef_Relationship (DT, R);
 
          if Is_Pointer (As_Ref) then
-            Result := Insert_Value (Result, Ptr_To_Ref (As_Ref, DT), 0);
+            Result := Insert_Value (Result, G_Is_Ref (As_Ref, DT), 0);
          elsif Is_Integer_Type (As_Ref)
-           and then Get_Type_Size (Type_Of (As_Ref)) = ULL (Thin_Pointer_Size)
+           and then Get_Scalar_Size (As_Ref) = Thin_Pointer_Size
          then
             Result := Insert_Value (Result, Int_To_Ref (As_Ref, DT), 0);
          end if;
@@ -895,7 +885,7 @@ package body GNATLLVM.Conversions is
 
          --  And then set it as a thin pointer
 
-         Result := Ptr_To_Relationship (Result, DT, Thin_Pointer);
+         Result := G_Is_Relationship (Result, DT, Thin_Pointer);
 
       --  Otherwise, get the input in the desired relationship and then
       --  convert the pointer.
@@ -1003,7 +993,7 @@ package body GNATLLVM.Conversions is
       --  it to an actual subprogram access type.
 
       if Is_Subprogram_Reference (V) then
-         return Ptr_To_Relationship (V, GT, Reference);
+         return G_Is_Ref (V, GT);
 
       --  If the types are the same, we're done except that we know
       --  nothing about Reference_To_Unknown
@@ -1041,14 +1031,14 @@ package body GNATLLVM.Conversions is
                  Get_Undef_Relationship (GT, Fat_Pointer);
                Bounds : constant GL_Value := Get_Array_Bounds (GT, V_GT, In_V);
                Data   : constant GL_Value :=
-                 Ptr_To_Relationship (Get (In_V, Reference), GT, Reference);
+                 G_Is_Relationship (Get (In_V, Reference), GT, Reference);
 
             begin
                return Insert_Value (Insert_Value (New_FP, Data, 0),
                                     Get (Bounds, Reference_To_Bounds), 1);
             end;
          else
-            return Ptr_To_Ref (Get (In_V, Reference), GT);
+            return G_Is_Ref (Get (In_V, Reference), GT);
          end if;
 
       --  At this point, we know that the result isn't an unconstrained
@@ -1056,7 +1046,7 @@ package body GNATLLVM.Conversions is
       --  to a reference.
 
       else
-         return Ptr_To_Ref (Remove_Padding (V), GT);
+         return G_Is_Ref (Remove_Padding (V), GT);
       end if;
    end Convert_Ref;
 
@@ -1070,15 +1060,15 @@ package body GNATLLVM.Conversions is
       Value : Value_T;
 
    begin
-      --  ??? Fixme later
-      if Type_Of (V) = MD then
-         return G_Is_Relationship (V, GT, R);
+      --  If this is already the proper type, return it.
 
-      --  If the input is an actual pointer, convert it
+      if Related_Type (V) = GT then
+         return V;
+
+      --  If the input is an actual pointer, just show it's of the proper type.
 
       elsif Is_Pointer (MD) then
-         return GM (Pointer_Cast (IR_Builder, +V, +MD, ""),
-                    GT, MD, R, V);
+         return G_Is (V, GT);
       end if;
 
       --  Otherwise, we have a composite pointer and must make a new
@@ -1153,7 +1143,7 @@ package body GNATLLVM.Conversions is
       --  since LLVM's combiner does too.
 
       elsif Get_Type_Kind (T) in Struct_Type_Kind | Array_Type_Kind
-        and then Get_Type_Size (T) < 1024 * BPU
+        and then Get_Type_Size_In_Bytes (T) < Max_Aggr_Const_Bytes
       then
          declare
             Nelts : constant unsigned :=
@@ -1233,7 +1223,7 @@ package body GNATLLVM.Conversions is
       else
          return Is_Nonsymbolic_Constant (V)
            and then not Contains_Restricted_Type (Out_MD)
-           and then Get_Type_Size (Out_MD) < 1024 * UBPU;
+           and then Get_Type_Size_In_Bytes (Out_MD) < Max_Aggr_Const_Bytes;
       end if;
    end Can_Convert_Aggregate_Constant;
 
@@ -1319,19 +1309,19 @@ package body GNATLLVM.Conversions is
    is
       In_T      : constant Type_T  := Type_Of (V);
       In_Size   : constant ULL     := Get_Type_Size (In_T);
-      In_Bytes  : constant ULL     := To_Bytes (In_Size);
+      In_Bytes  : constant ULL     := Get_Type_Size_In_Bytes (In_T);
       Cvt_T     : constant Type_T  :=
         (if   Get_Type_Kind (In_T) /= Integer_Type_Kind
-              or else Get_Scalar_Bit_Size (In_T) = In_Size
+              or else ULL (Get_Scalar_Size (In_T)) = In_Size
          then In_T else Int_Ty (In_Bytes * UBPU));
       --  If we have a non-byte-width input type, make one that rounds up the
       --  size. We do the same for the output type below.
 
       Out_Size  : constant ULL     := Get_Type_Size (T);
-      Out_Bytes : constant ULL     := To_Bytes (Out_Size);
+      Out_Bytes : constant ULL     := Get_Type_Size_In_Bytes (T);
       Out_T     : constant Type_T  :=
         (if   Get_Type_Kind (T) /= Integer_Type_Kind
-              or else Get_Scalar_Bit_Size (T) = Out_Size
+              or else ULL (Get_Scalar_Size (T)) = Out_Size
          then T else Int_Ty (Out_Bytes * UBPU));
       In_V      : constant Value_T :=
         (if Cvt_T = In_T then V else Z_Ext (IR_Builder, V, Cvt_T, ""));

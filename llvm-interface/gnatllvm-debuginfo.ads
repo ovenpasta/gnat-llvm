@@ -44,6 +44,17 @@ package GNATLLVM.DebugInfo is
    --  Produce and return a DIFile entry for the specified source file index
 
    function Create_Subprogram_Debug_Info
+     (N        : Node_Id;
+      E        : Opt_Subprogram_Kind_Id := Empty;
+      Name     : String                 := "";
+      Ext_Name : String                 := "") return Metadata_T
+     with Pre  => Present (N),
+          Post => not Emit_Debug_Info
+                  or else Present (Create_Subprogram_Debug_Info'Result);
+   --  Create debugging information for entity E using
+   --  the line number information in N for the location.
+
+   function Create_Subprogram_Debug_Info
      (Func     : GL_Value;
       N        : Node_Id;
       E        : Opt_Subprogram_Kind_Id := Empty;
@@ -54,6 +65,13 @@ package GNATLLVM.DebugInfo is
                   or else Present (Create_Subprogram_Debug_Info'Result);
    --  Create debugging information for Func with entity E using
    --  the line number information in N for the location.
+
+   function Create_Subprogram_Renaming (N : Node_Id) return Metadata_T;
+   --  Create debugging information for the given subprogram renaming.
+
+   procedure Create_Subprogram_Declaration (Func : GL_Value;
+                                            E : Subprogram_Kind_Id);
+   --  Create debugging information for a subprogram declaration.
 
    procedure Push_Lexical_Debug_Scope (N : Node_Id)
      with Pre => Present (N);
@@ -72,10 +90,19 @@ package GNATLLVM.DebugInfo is
    --  must be cancelled with a "pop" and the position will be frozen until
    --  the all pushes have been popped.
 
+   procedure Create_Constant_Debug_Data (E : Entity_Id; V : GL_Value)
+     with Pre => not Is_Type (E) and then Present (V);
+   --  Build debugging data for E, a constant, with V as its location.
+
    procedure Create_Global_Variable_Debug_Data (E : Entity_Id; V : GL_Value)
      with Pre => not Is_Type (E) and then Present (V);
    --  Build debugging data for E, a global variable, with V as its
    --  location.
+
+   function Create_Global_Variable_Declaration (E : Entity_Id)
+     return Metadata_T with Pre => Present (E);
+   --  Return the LLVM declaration of a global variable representing
+   --  E, creating it if necessary.
 
    procedure Create_Local_Variable_Debug_Data
      (E : Entity_Id; V : GL_Value; Arg_Num : Nat := 0)
@@ -83,14 +110,21 @@ package GNATLLVM.DebugInfo is
    --  Likewise, for local variables. Arg_Num is the argument number if
    --  this is for a parameter.
 
+   procedure Create_Renaming_Debug_Data (E : Entity_Id; GT : GL_Type);
+   --  Create debug info for a variable renaming.
+
    procedure Add_Label_Debug_Info (E : Entity_Id; B : Basic_Block_T)
      with Pre => Present (E);
    --  Add debugging info for the label E, corresponding to the
    --  given basic block.
 
-   procedure Import_Module (N : Node_Id)
+   procedure Import_Module (E : Entity_Id; N : Node_Id;
+                            Name : Entity_Id := Empty)
      with Pre => Present (N);
-   --  Add debugging info for the "use" clause N.
+   --  Add debugging info for an imported package.  E is the package
+   --  being imported.  N is used for the location of the import.
+   --  NAME, if given, is the imported name -- this is used for
+   --  package renamings.
 
    function Create_Type_Data (GT : GL_Type;
                               M : access Discriminant_Map := null)

@@ -18,6 +18,7 @@
 with Einfo.Utils; use Einfo.Utils;
 with Errout;      use Errout;
 with Exp_Util;    use Exp_Util;
+with Get_Targ;    use Get_Targ;
 with Nlists;      use Nlists;
 with Opt;         use Opt;
 with Restrict;    use Restrict;
@@ -69,11 +70,19 @@ package body GNATLLVM.Compile is
    ------------------
 
    procedure GNAT_To_LLVM (GNAT_Root : N_Compilation_Unit_Id) is
-      Size_Type   : Opt_Signed_Integer_Kind_Id;
-      Int_32_Type : Opt_Signed_Integer_Kind_Id;
-      Int_64_Type : Opt_Signed_Integer_Kind_Id;
+      Bitsize_Bits : Nat;
+      Size_Type    : Opt_Modular_Integer_Kind_Id;
+      Bitsize_Type : Opt_Signed_Integer_Kind_Id;
+      Int_32_Type  : Opt_Signed_Integer_Kind_Id;
+      Int_64_Type  : Opt_Signed_Integer_Kind_Id;
 
    begin
+      --  Record that we've been called. This allows us to perform some later
+      --  actions only if we haven't been called (e.g., because there was no
+      --  code to compile in the source file).
+
+      Back_End_Called := True;
+
       --  If we're going to generate C code (or LLVM IR as if we were to
       --  generate C code), initialize that subsystem.
 
@@ -88,9 +97,20 @@ package body GNATLLVM.Compile is
       Initialize_Environment;
       Thin_Pointer_Size := Set_Targ.Pointer_Size;
       Fat_Pointer_Size  := Thin_Pointer_Size * 2;
-      Size_Type         := Stand_Type (Bits_Per_Word);
+      Size_Type         := Stand_Type (Bits_Per_Word, Unsigned => True);
+      Bitsize_Bits      :=
+        (if Bits_Per_Word <= 16 then 32 else 64);
+      Bitsize_Type      := Stand_Type (Bitsize_Bits);
       Int_32_Type       := Stand_Type (32);
       Int_64_Type       := Stand_Type (64);
+
+      --  If we don't have a standard type that we can safely use for sizes
+      --  in bits, use the one for sizes in bytes and accept that we may
+      --  overflow.
+
+      if No (Bitsize_Type) then
+         Bitsize_Type := Size_Type;
+      end if;
 
       --  Do some sanity checking of type sizes to ensure they're
       --  nondecreasing.
@@ -117,9 +137,9 @@ package body GNATLLVM.Compile is
       --  Get single bit and single byte values and types, max alignmen
       --  and maximum integer size.
 
-      BPU          := Bits_Per_Unit;
+      BPU          := Get_Bits_Per_Unit;
       UBPU         := ULL (BPU);
-      Bit_MD       := Int_Ty (1);
+      Bit_MD       := Int_Ty (Nat (1));
       Byte_MD      := Int_Ty (BPU);
       Max_Align    := Maximum_Alignment * BPU;
       Max_Int_Size := (if   Enable_128bit_Types then Long_Long_Long_Size
@@ -146,28 +166,38 @@ package body GNATLLVM.Compile is
 
       Namet.Unlock;
 
-      --  We must elaborate Size_Type first because its needed to elaborate
-      --  all other types and we need to have a kludge here to set the sizes
-      --  of the GL_Type only when the below variables have been set.
+      --  We must elaborate Bitsize_Type first because its needed to
+      --  elaborate all other types and we need to have a kludge here to
+      --  set the sizes of the GL_Type only when the below variables have
+      --  been set.
 
-      Size_GL_Type := Primitive_GL_Type (Size_Type);
-      Size_MD      := Type_Of (Size_Type);
-      Size_T       := +Size_MD;
+      Bitsize_GL_Type := Make_GT_Alternative (Primitive_GL_Type (Bitsize_Type),
+                                              Check_Overflow => True);
+      Bitsize_MD      := Type_Of (Bitsize_Type);
+      Bitsize_T       := +Bitsize_MD;
+      Size_GL_Type    := Make_GT_Alternative (Primitive_GL_Type (Size_Type),
+                                              Check_Overflow => True);
+      Size_MD         := Type_Of (Size_Type);
+      Size_T          := +Size_MD;
+      --  ??? the usage of Update_GL_Type should be cleaned up -
+      --  it was meant to create the type in the first place
       Update_GL_Type (Size_GL_Type, Size_MD, False);
+      Update_GL_Type (Bitsize_GL_Type, Bitsize_MD, False);
       Update_GL_Type (Base_GL_Type (Size_Type), Size_MD, False);
+      Update_GL_Type (Base_GL_Type (Bitsize_Type), Bitsize_MD, False);
 
       --  Create GL_Types for builtin types. Create Boolean first because
       --  we use it internally to make boolean constants in the evaluation
       --  of expressions used in elaborating other types.
 
       Boolean_GL_Type   := Primitive_GL_Type (Standard_Boolean);
-      A_Char_GL_Type    := Primitive_GL_Type (Standard_A_Char);
       SSI_GL_Type       := Primitive_GL_Type (Standard_Short_Short_Integer);
       SI_GL_Type        := Primitive_GL_Type (Standard_Short_Integer);
       Integer_GL_Type   := Primitive_GL_Type (Standard_Integer);
       LI_GL_Type        := Primitive_GL_Type (Standard_Long_Integer);
       LLI_GL_Type       := Primitive_GL_Type (Standard_Long_Long_Integer);
       Max_Int_GL_Type   := Primitive_GL_Type (Standard_Long_Long_Long_Integer);
+      A_Char_GL_Type    := Primitive_GL_Type (Standard_A_Char);
       Void_GL_Type      := Primitive_GL_Type (Standard_Void_Type);
       Any_Array_GL_Type := Primitive_GL_Type (Any_Array);
 
@@ -201,15 +231,14 @@ package body GNATLLVM.Compile is
       --  and from a suitable integer representation of the address.
 
       Address_GL_Type := Primitive_GL_Type (Standard_Address);
-      Address_MD      :=
-        (if Tagged_Pointers then Void_Ptr_MD else Type_Of (Address_GL_Type));
+      Address_MD      := Type_Of (Address_GL_Type);
       Address_T       := +Address_MD;
 
       --  The size of a pointer is specified in both the LLVM data layout
       --  string (usually from a --target specification) and the target
       --  parameter file. Make sure they agree.
 
-      if Get_Scalar_Bit_Size (Void_Ptr_T) /= ULL (Thin_Pointer_Size) then
+      if Get_Type_Size (Void_Ptr_T) /= ULL (Thin_Pointer_Size) then
          Early_Error
            ("Pointer size mismatch between target and target parameters");
       end if;
@@ -581,10 +610,7 @@ package body GNATLLVM.Compile is
          when N_Subprogram_Renaming_Declaration =>
 
             --  Nothing is needed except for debugging information.
-            --  ??? Skip it for now. Note that in any case, we should
-            --  skip Intrinsic subprograms
-
-            null;
+            Discard (Create_Subprogram_Renaming (N));
 
          when N_Implicit_Label_Declaration =>
 
@@ -614,7 +640,7 @@ package body GNATLLVM.Compile is
             end if;
 
          when N_Null_Statement =>
-            null;
+            Emit_Null_Statement (N);
 
          when N_Label =>
             Discard (Enter_Block_With_Node (N));
@@ -675,7 +701,7 @@ package body GNATLLVM.Compile is
          begin
             --  Start by elaborating this type via its fullest view
 
-            Discard (Type_Of (FT));
+            Elaborate (FT);
 
             --  If the fullest view isn't the same as the type being
             --  declared, copy the annotations from the full type to the
@@ -730,9 +756,7 @@ package body GNATLLVM.Compile is
             | N_Generic_Package_Declaration
             | N_Generic_Subprogram_Declaration
             | N_Itype_Reference
-            | N_Number_Declaration
             | N_Package_Instantiation
-            | N_Package_Renaming_Declaration
             | N_Procedure_Instantiation
             | N_Protected_Type_Declaration
             | N_Record_Representation_Clause
@@ -743,8 +767,21 @@ package body GNATLLVM.Compile is
            =>
             null;
 
+         when N_Number_Declaration =>
+            Create_Constant_Debug_Data (Defining_Identifier (N),
+                                        Emit_Expression (Expression (N)));
+
+         when N_Package_Renaming_Declaration => declare
+            Unit_Name : constant Node_Id := Defining_Unit_Name (N);
+         begin
+            Import_Module (Entity (Name (N)), N,
+                           (if Nkind (Unit_Name) = N_Defining_Program_Unit_Name
+                            then Defining_Identifier (Unit_Name)
+                            else Unit_Name));
+         end;
+
          when N_Use_Package_Clause =>
-            Import_Module (N);
+            Import_Module (Entity (Name (N)), N);
 
          when N_Push_Constraint_Error_Label .. N_Pop_Storage_Error_Label =>
             Process_Push_Pop_xxx_Error_Label (N);
@@ -762,7 +799,8 @@ package body GNATLLVM.Compile is
                   Expr : constant N_Subexpr_Id := Expression (N);
 
                begin
-                  if Library_Level and then not Is_Static_Address (Expr) then
+                  if Library_Level and then not Is_Static_Or_Address (Expr)
+                  then
                      Add_To_Elab_Proc (Expr, For_GT => Full_GL_Type (Expr));
                   else
                      Set_Value (Expr, Emit_Expression (Expr));
@@ -826,8 +864,7 @@ package body GNATLLVM.Compile is
       then
          Result := Get_Value (Entity (N));
       else
-         Result :=
-           Emit (N, LHS, For_LHS => For_LHS, Prefer_LHS => True);
+         Result := Emit (N, LHS, For_LHS => For_LHS, Prefer_LHS => True);
 
          --  If we have an Undef as data, turn it into an undef reference.
          --  The normal handling of Get, allocating it as a variable, isn't
@@ -1277,7 +1314,7 @@ package body GNATLLVM.Compile is
                     (Build_Field_Load (Emit (Prefix (N),
                                              For_LHS    => For_LHS,
                                              Prefer_LHS => Prefer_LHS),
-                                       Entity (Selector_Name (N)),
+                                       In_F       => Selector_Field (N),
                                        LHS        => LHS,
                                        For_LHS    => For_LHS,
                                        Prefer_LHS => Prefer_LHS,

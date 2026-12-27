@@ -17,6 +17,7 @@
 
 with Ada.Containers.Vectors;
 
+with Exp_Dbug;   use Exp_Dbug;
 with Nlists;     use Nlists;
 with Sem_Aux;    use Sem_Aux;
 with Sinput;     use Sinput;
@@ -124,7 +125,8 @@ package body GNATLLVM.Records.Debug is
       Original_Type    : Entity_Id;
       Is_Union         : Boolean;
       Toplevel_Members : in out Member_Vector;
-      Outermost_Call   : Boolean) return Metadata_Array;
+      Outermost_Call   : Boolean;
+      Chained          : Boolean) return Metadata_Array;
    --  Convert a chain of Record_Info_Ids to LLVM debug metadata, returning
    --  an array holding the metadata for the relevant fields.
    --  Toplevel_Members points to the vector of members for the outermost
@@ -164,7 +166,7 @@ package body GNATLLVM.Records.Debug is
             return Empty_Result;
          end if;
 
-         Decode_Range (Choice, Low, High);
+         Decode_Range (Choice, Low, High, True);
          Choice_Table.Append (uint64_t (UI_To_ULL (Low)));
          Choice_Table.Append (uint64_t (UI_To_ULL (High)));
          Next (Choice);
@@ -217,6 +219,18 @@ package body GNATLLVM.Records.Debug is
    function Convert_To_Dwarf_Expression
      (Expr : Node_Ref_Or_Val; Original_Type : Entity_Id) return Metadata_T
    is
+
+      package Var_Vector_Pkg is new Ada.Containers.Vectors
+        (Index_Type => Nat,
+         Element_Type => Metadata_T);
+      Var_Vector : Var_Vector_Pkg.Vector;
+      --  A vector holding all the variables used by the expression
+      --  being converted.  Because the number of variable references
+      --  is expected to normally be very small, a map is not used,
+      --  and instead the vector is simply searched when adding new
+      --  references.  The argument (used by DW_OP_LLVM_arg) value for
+      --  a variable is its (zero-based) index in the vector.
+
       Could_Not_Convert : Boolean := False;
       --  If this expression could not be converted to a DWARF expression
       --  for some reason, this flag will be set.
@@ -490,16 +504,20 @@ package body GNATLLVM.Records.Debug is
       -----------
 
       procedure Const (Val : Node_Ref_Or_Val) is
-         Int_Val : constant Int := UI_To_Int (Val);
-
       begin
-         if Int_Val < 0 then
-            Expression.Append (DW_OP_consts);
-         else
-            Expression.Append (DW_OP_constu);
-         end if;
+         --  A constant needn't be in the range of Int: a bound such as
+         --  Integer'First comes as the negation of 2**31. DWARF takes any
+         --  64-bit value, signed or unsigned.
 
-         Expression.Append (uint64_t (Int_Val));
+         if Val >= 0 and then UI_Is_In_ULL_Range (Val) then
+            Expression.Append (DW_OP_constu);
+            Expression.Append (uint64_t (UI_To_ULL (Val)));
+         elsif Val < 0 and then Val >= -(Uint_2 ** 63) then
+            Expression.Append (DW_OP_consts);
+            Expression.Append (uint64_t (UI_To_ULL (Val + Uint_2 ** 64)));
+         else
+            Could_Not_Convert := True;
+         end if;
       end Const;
 
       ------------------
@@ -647,12 +665,55 @@ package body GNATLLVM.Records.Debug is
       --------------
 
       procedure Variable (Val : Node_Ref_Or_Val) is
-         pragma Unreferenced (Val);
+         --  The negation is here to coordinate with the
+         --  repinfo-generating code to smuggle the entity through.
+         --  See that code to understand the reason this is done.
+         N : constant N_Subexpr_Id := Get_Dynamic_SO_Entity (-Val);
+         MD : Metadata_T := No_Metadata_T;
+         Index : Integer := -1;
       begin
+         --  It's important to check this early, because we don't want
+         --  to create a global variable that then isn't referenced.
+         if not Can_Create_Expression_With_Variable then
+            Could_Not_Convert := True;
+            return;
+         end if;
 
-         --  ??? Not implemented yet
+         if Nkind (N) not in N_Has_Entity then
+            Could_Not_Convert := True;
+            return;
+         end if;
 
-         Could_Not_Convert := True;
+         if Present (N) and then Present (Entity (N)) then
+            MD := Get_Debug_Metadata (Entity (N));
+            if No (MD) then
+               MD := Create_Global_Variable_Declaration (Entity (N));
+            end if;
+         end if;
+
+         if No (MD) then
+            Could_Not_Convert := True;
+            return;
+         end if;
+
+         --  If we've already used this variable in this expression,
+         --  just re-use the same index.
+         for I in Var_Vector.First_Index .. Var_Vector.Last_Index loop
+            if Var_Vector (I) = MD then
+               Index := Integer (I);
+               exit;
+            end if;
+         end loop;
+
+         --  Otherwise, add a new variable to the vector of
+         --  references.
+         if Index = -1 then
+            Index := Integer (Var_Vector.Length);
+            Var_Vector.Append (MD);
+         end if;
+
+         Expression.Append (DW_OP_LLVM_arg);
+         Expression.Append (uint64_t (Index));
       end Variable;
 
    begin --  Start of processing for Convert_To_Dwarf_Expression
@@ -671,15 +732,33 @@ package body GNATLLVM.Records.Debug is
       end if;
 
       declare
-         Data : aliased Dwarf_Expression (0 .. Nat (Expression.Length) - 1);
+         type Aliased_Metadata_Array is
+            array (Nat range <>) of aliased Metadata_T;
 
+         Data : aliased Dwarf_Expression (0 .. Nat (Expression.Length) - 1);
+         Vars : aliased Aliased_Metadata_Array
+           (0 .. Nat (Var_Vector.Length) - 1);
       begin
          for I in Data'Range loop
             Data (I) := Expression (I);
          end loop;
 
-         return DI_Builder_Create_Expression
-           (DI_Builder, Data (Data'First)'Access, Data'Length);
+         for I in Vars'Range loop
+            Vars (I) := Var_Vector (I);
+         end loop;
+
+         if Var_Vector.Length > 0 then
+            return DI_Create_Expression_With_Variables
+              (DI_Builder,
+               Data (Data'First)'Access,
+               Data'Length,
+               Vars (Vars'First)'Access,
+               Vars'Length);
+         else
+            return DI_Builder_Create_Expression (DI_Builder,
+                                                 Data (Data'First)'Access,
+                                                 Data'Length);
+         end if;
       end;
    end Convert_To_Dwarf_Expression;
 
@@ -740,7 +819,10 @@ package body GNATLLVM.Records.Debug is
             Storage_Offset : constant ULL        := (Offset / UBPU) * UBPU;
 
          begin
-            if Is_Bitfield (F) then
+            if Is_Bitfield_By_Rep (F) or else
+               (Known_Static_Esize (Etype (F))
+                and then Esize (F) /= Esize (Etype (F)))
+            then
                MD := DI_Create_Bit_Field_Member_Type
                  (No_Metadata_T, Name, File, Get_Physical_Line_Number (F_S),
                   UI_To_ULL (Esize (F)), Offset, Storage_Offset, Mem_MD,
@@ -803,17 +885,39 @@ package body GNATLLVM.Records.Debug is
       for J in RI.Variants'Range loop
          declare
             Empty_Fields : Metadata_Array (1 .. 0);
-            Fields       : constant Metadata_Array :=
-              (if   Present (RI.Variants (J))
+
+            Initial_Fields : constant Metadata_Array :=
+              (if Present (RI.Variants (J))
                then Convert_RI_Chain (M, RI.Variants (J), Original_Type,
-                                      Is_Union, Toplevel_Members, False)
+                                      Is_Union, Toplevel_Members, False, True)
                else Empty_Fields);
+
+            Fields       : constant Metadata_Array :=
+              (if Present (RI.Overlap_Variants (J))
+               then Initial_Fields &
+                    Convert_RI_Chain (M, RI.Overlap_Variants (J),
+                                      Original_Type, Is_Union,
+                                      Toplevel_Members, False, False)
+               else Initial_Fields);
 
          begin
             if Is_Union then
-               for I in Fields'Range loop
-                  Member_Table.Append (Fields (I));
-               end loop;
+               declare
+                  Size_In_Bits : constant ULL :=
+                    UI_To_ULL (Esize (Original_Type));
+                  Dummy_Type : constant Metadata_T :=
+                    DI_Create_Struct_Type
+                      (No_Metadata_T, "",
+                       Size_In_Bits, 0, DI_Flag_Artificial,
+                       No_Metadata_T, Fields, 0, No_Metadata_T, "");
+               begin
+                  Get_Variant_Encoding (Var_Node);
+                  Member_Table.Append
+                    (DI_Create_Member_Type (No_Metadata_T,
+                                            Name_Buffer (1 .. Name_Len),
+                                            Size_In_Bits, 0, 0, Dummy_Type,
+                                            DI_Flag_Zero));
+               end;
             else
                declare
                   Choices : constant Word_Array :=
@@ -829,8 +933,6 @@ package body GNATLLVM.Records.Debug is
 
          Next (Var_Node);
       end loop;
-
-      --  ??? Handle Overlap_Variants here
 
       declare
          Members : Metadata_Array (1 .. Member_Table.Last);
@@ -854,7 +956,8 @@ package body GNATLLVM.Records.Debug is
       Original_Type    : Entity_Id;
       Is_Union         : Boolean;
       Toplevel_Members : in out Member_Vector;
-      Outermost_Call   : Boolean) return Metadata_Array
+      Outermost_Call   : Boolean;
+      Chained          : Boolean) return Metadata_Array
    is
       Local_Members     : aliased Member_Vector;
       Members_To_Update : constant access Member_Vector :=
@@ -905,6 +1008,7 @@ package body GNATLLVM.Records.Debug is
             F_Idx := FI.Next;
          end loop;
 
+         exit when not Chained;
          Ridx := RI.Next;
       end loop;
 
@@ -980,7 +1084,7 @@ package body GNATLLVM.Records.Debug is
 
    begin
       return Convert_RI_Chain (M, Start, Original_Type, Is_Union,
-                               Toplevel_Members, True);
+                               Toplevel_Members, True, True);
    end Convert_RI_Chain;
 
    ------------------------------

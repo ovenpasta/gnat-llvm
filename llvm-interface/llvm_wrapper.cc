@@ -1,4 +1,6 @@
+#include <memory>
 #include <optional>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -8,6 +10,7 @@
 #include "llvm-c/Types.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
@@ -17,6 +20,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
@@ -35,19 +39,27 @@
 #include "llvm/IR/Module.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
+#if LLVM_VERSION_MAJOR < 22
 #include "llvm/Passes/PassPlugin.h"
+#else
+#include "llvm/Plugins/PassPlugin.h"
+#endif
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/AArch64TargetParser.h"
+#include "llvm/TargetParser/RISCVISAInfo.h"
+#include "llvm/TargetParser/RISCVTargetParser.h"
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizer.h"
+#include "llvm/Transforms/Instrumentation/HWAddressSanitizer.h"
 #include "llvm/Transforms/Instrumentation/SanitizerCoverage.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
 #include "llvm/Transforms/Scalar/LoopRotation.h"
@@ -73,10 +85,10 @@ extern "C" Instruction *Get_Latest_Instruction(IRBuilder<> *bld) {
   return dyn_cast<Instruction>(&*--bld->GetInsertPoint());
 }
 
-extern "C" void Add_Debug_Flags(Module *TheModule) {
+extern "C" void Add_Debug_Flags(Module *TheModule, uint32_t version) {
   TheModule->addModuleFlag(Module::Warning, "Debug Info Version",
                            DEBUG_METADATA_VERSION);
-  TheModule->addModuleFlag(Module::Warning, "Dwarf Version", 4);
+  TheModule->addModuleFlag(Module::Warning, "Dwarf Version", version);
 }
 
 extern "C" MDBuilder *Create_MDBuilder_In_Context(LLVMContext &Ctx) {
@@ -91,9 +103,62 @@ extern "C" void Add_Cold_Attribute(Function *fn) {
   fn->addFnAttr(Attribute::Cold);
 }
 
+extern "C" void Add_Asm_Element_Type(CallBase *Call, unsigned Index,
+                                     Type *ElementType) {
+  Call->addParamAttr(
+      Index,
+      Attribute::get(Call->getContext(), Attribute::ElementType, ElementType));
+}
+
+extern "C" void Set_Asm_Location(Instruction *Call, uint64_t Location) {
+  auto &Ctx = Call->getContext();
+  auto *Loc = ConstantAsMetadata::get(
+      ConstantInt::get(Type::getInt64Ty(Ctx), Location));
+  Call->setMetadata("srcloc", MDNode::get(Ctx, Loc));
+}
+
+using AsmDiagnosticCallback = void (*)(uint64_t, const char *, int);
+
+namespace {
+class AsmDiagnosticHandler : public llvm::DiagnosticHandler {
+  AsmDiagnosticCallback Callback;
+  std::unique_ptr<llvm::DiagnosticHandler> Previous;
+
+public:
+  AsmDiagnosticHandler(AsmDiagnosticCallback Callback,
+                       std::unique_ptr<llvm::DiagnosticHandler> Previous)
+      : Callback(Callback), Previous(std::move(Previous)) {}
+
+  bool handleDiagnostics(const llvm::DiagnosticInfo &DI) override {
+    if (const auto *Asm = dyn_cast<DiagnosticInfoInlineAsm>(&DI)) {
+      if (Asm->getLocCookie() &&
+          (DI.getSeverity() == DS_Error || DI.getSeverity() == DS_Warning)) {
+        Callback(Asm->getLocCookie(), Asm->getMsgStr().str().c_str(),
+                 DI.getSeverity() == DS_Warning);
+        return true;
+      }
+    }
+    return Previous && Previous->handleDiagnostics(DI);
+  }
+};
+} // namespace
+
+extern "C" void Install_Asm_Diagnostic_Handler(LLVMContext *Ctx,
+                                               AsmDiagnosticCallback Callback) {
+  Ctx->setDiagnosticHandler(std::make_unique<AsmDiagnosticHandler>(
+      Callback, Ctx->getDiagnosticHandler()));
+}
+
+// ??? This function and its uses should be removed when System.Address
+// change is merged.
+static bool isPointerParam(Function *fn, unsigned idx) {
+  return fn->getFunctionType()->getParamType(idx)->isPointerTy();
+}
+
 extern "C" void Add_Dereferenceable_Attribute(Function *fn, unsigned idx,
                                               unsigned long long Bytes) {
-  fn->addDereferenceableParamAttr(idx, Bytes);
+  if (isPointerParam(fn, idx))
+    fn->addDereferenceableParamAttr(idx, Bytes);
 }
 
 extern "C" void Add_Ret_Dereferenceable_Attribute(Function *fn,
@@ -105,7 +170,8 @@ extern "C" void Add_Ret_Dereferenceable_Attribute(Function *fn,
 extern "C" void
 Add_Dereferenceable_Or_Null_Attribute(Function *fn, unsigned idx,
                                       unsigned long long Bytes) {
-  fn->addDereferenceableOrNullParamAttr(idx, Bytes);
+  if (isPointerParam(fn, idx))
+    fn->addDereferenceableOrNullParamAttr(idx, Bytes);
 }
 
 extern "C" void
@@ -131,10 +197,6 @@ extern "C" void Add_Uwtable_Attribute(Function *fn) {
   fn->setUWTableKind(UWTableKind::Default);
 }
 
-extern "C" void Add_Fn_Readonly_Attribute(Function *fn) {
-  fn->setOnlyReadsMemory();
-}
-
 extern "C" void Add_Named_Attribute(Function *fn, const char *name,
                                     const char *val, LLVMContext &Ctx) {
   fn->addFnAttr(Attribute::get(Ctx, StringRef(name, strlen(name)),
@@ -151,7 +213,8 @@ extern "C" void Add_Nest_Attribute(Value *v, unsigned idx) {
 }
 
 extern "C" void Add_Noalias_Attribute(Function *fn, unsigned idx) {
-  fn->addParamAttr(idx, Attribute::NoAlias);
+  if (isPointerParam(fn, idx))
+    fn->addParamAttr(idx, Attribute::NoAlias);
 }
 
 extern "C" void Add_Ret_Noalias_Attribute(Function *fn) {
@@ -160,6 +223,8 @@ extern "C" void Add_Ret_Noalias_Attribute(Function *fn) {
 
 extern "C" void Add_Nocapture_Attribute(LLVMContext *Context, Function *fn,
                                         unsigned idx) {
+  if (!isPointerParam(fn, idx))
+    return;
 #if LLVM_VERSION_MAJOR < 21
   fn->addParamAttr(idx, Attribute::NoCapture);
 #else
@@ -169,7 +234,8 @@ extern "C" void Add_Nocapture_Attribute(LLVMContext *Context, Function *fn,
 }
 
 extern "C" void Add_Non_Null_Attribute(Function *fn, unsigned idx) {
-  fn->addParamAttr(idx, Attribute::NonNull);
+  if (isPointerParam(fn, idx))
+    fn->addParamAttr(idx, Attribute::NonNull);
 }
 
 extern "C" void Add_Ret_Non_Null_Attribute(Function *fn, unsigned idx) {
@@ -177,11 +243,17 @@ extern "C" void Add_Ret_Non_Null_Attribute(Function *fn, unsigned idx) {
 }
 
 extern "C" void Add_Readonly_Attribute(Function *fn, unsigned idx) {
-  fn->addParamAttr(idx, Attribute::ReadOnly);
+  if (isPointerParam(fn, idx))
+    fn->addParamAttr(idx, Attribute::ReadOnly);
 }
 
 extern "C" void Add_Writeonly_Attribute(Function *fn, unsigned idx) {
-  fn->addParamAttr(idx, Attribute::WriteOnly);
+  if (isPointerParam(fn, idx))
+    fn->addParamAttr(idx, Attribute::WriteOnly);
+}
+
+extern "C" void Add_Optimize_For_Size_Attribute(Function *fn) {
+  fn->addFnAttr(Attribute::OptimizeForSize);
 }
 
 extern "C" void Add_Opt_For_Fuzzing_Attribute(Function *fn) {
@@ -192,8 +264,23 @@ extern "C" void Add_Sanitize_Address_Attribute(Function *fn) {
   fn->addFnAttr(Attribute::SanitizeAddress);
 }
 
+extern "C" void Add_Sanitize_HW_Address_Attribute(Function *fn) {
+  fn->addFnAttr(Attribute::SanitizeHWAddress);
+}
+
 extern "C" void Add_No_Implicit_Float_Attribute(Function *fn) {
   fn->addFnAttr(Attribute::NoImplicitFloat);
+}
+
+extern "C" void Add_Hardware_Shadow_Stack_Attribute(Function *fn) {
+  // Clang adds the attribute only when targeting RISC-V, but there should be
+  // no harm in adding it unconditionally because it's never read outside of
+  // RISC-V frame lowering.
+  fn->addFnAttr("hw-shadow-stack");
+}
+
+extern "C" void Add_No_Red_Zone_Attribute(Function *fn) {
+  fn->addFnAttr(Attribute::NoRedZone);
 }
 
 extern "C" bool Has_Inline_Attribute(Function *fn) {
@@ -232,7 +319,7 @@ Create_TBAA_Struct_Type_Node(LLVMContext &ctx, MDBuilder *MDHelper,
   Ops[0] = parent;
   Ops[1] = MDHelper->createConstant(ConstantInt::get(Int64, size));
   Ops[2] = MDHelper->createString(name);
-  for (unsigned i = 0; i < num_fields; i++) {
+  for (int i = 0; i < num_fields; i++) {
     Ops[3 + i * 3] = fields[i];
     Ops[3 + i * 3 + 1] =
         MDHelper->createConstant(ConstantInt::get(Int64, offsets[i]));
@@ -249,7 +336,7 @@ extern "C" MDNode *Create_TBAA_Struct_Node(LLVMContext &ctx,
                                            uint64_t sizes[]) {
   Type *Int64 = Type::getInt64Ty(ctx);
   SmallVector<Metadata *, 8> Ops(num_fields * 3);
-  for (unsigned i = 0; i < num_fields; i++) {
+  for (int i = 0; i < num_fields; i++) {
     Ops[i * 3] = MDHelper->createConstant(ConstantInt::get(Int64, offsets[i]));
     Ops[i * 3 + 1] =
         MDHelper->createConstant(ConstantInt::get(Int64, sizes[i]));
@@ -319,10 +406,14 @@ extern "C" Value *Build_MemCpy(IRBuilder<> *bld, Value *Dst, unsigned DstAlign,
   return bld->CreateMemCpy(Dst, MaybeAlign(DstAlign), Src, MaybeAlign(SrcAlign),
                            Size, isVolatile, TBAATag, TBAAStructTag, ScopeTag,
                            NoAliasTag);
-#else
+#elif LLVM_VERSION_MAJOR < 22
   return bld->CreateMemCpy(
       Dst, MaybeAlign(DstAlign), Src, MaybeAlign(SrcAlign), Size, isVolatile,
       AAMDNodes(TBAATag, TBAAStructTag, ScopeTag, NoAliasTag));
+#else
+  return bld->CreateMemCpy(
+      Dst, MaybeAlign(DstAlign), Src, MaybeAlign(SrcAlign), Size, isVolatile,
+      AAMDNodes(TBAATag, TBAAStructTag, ScopeTag, NoAliasTag, nullptr));
 #endif
 }
 
@@ -334,10 +425,14 @@ extern "C" Value *Build_MemMove(IRBuilder<> *bld, Value *Dst, unsigned DstAlign,
   return bld->CreateMemMove(Dst, MaybeAlign(DstAlign), Src,
                             MaybeAlign(SrcAlign), Size, isVolatile, TBAATag,
                             ScopeTag, NoAliasTag);
-#else
+#elif LLVM_VERSION_MAJOR < 22
   return bld->CreateMemMove(Dst, MaybeAlign(DstAlign), Src,
                             MaybeAlign(SrcAlign), Size, isVolatile,
                             AAMDNodes(TBAATag, nullptr, ScopeTag, NoAliasTag));
+#else
+  return bld->CreateMemMove(
+      Dst, MaybeAlign(DstAlign), Src, MaybeAlign(SrcAlign), Size, isVolatile,
+      AAMDNodes(TBAATag, nullptr, ScopeTag, NoAliasTag, nullptr));
 #endif
 }
 
@@ -348,20 +443,32 @@ extern "C" Value *Build_MemSet(IRBuilder<> *bld, Value *Ptr, Value *Val,
 #if LLVM_VERSION_MAJOR < 21
   return bld->CreateMemSet(Ptr, Val, Size, MaybeAlign(align), isVolatile,
                            TBAATag, ScopeTag, NoAliasTag);
-#else
+#elif LLVM_VERSION_MAJOR < 22
   return bld->CreateMemSet(Ptr, Val, Size, MaybeAlign(align), isVolatile,
                            AAMDNodes(TBAATag, nullptr, ScopeTag, NoAliasTag));
+#else
+  return bld->CreateMemSet(
+      Ptr, Val, Size, MaybeAlign(align), isVolatile,
+      AAMDNodes(TBAATag, nullptr, ScopeTag, NoAliasTag, nullptr));
 #endif
 }
 
 extern "C" CallInst *Create_Lifetime_Start(IRBuilder<> *bld, Value *Ptr,
                                            ConstantInt *Size) {
+#if LLVM_VERSION_MAJOR < 22
   return bld->CreateLifetimeStart(Ptr, Size);
+#else
+  return bld->CreateLifetimeStart(Ptr);
+#endif
 }
 
 extern "C" CallInst *Create_Lifetime_End(IRBuilder<> *bld, Value *Ptr,
                                          ConstantInt *Size) {
+#if LLVM_VERSION_MAJOR < 22
   return bld->CreateLifetimeEnd(Ptr, Size);
+#else
+  return bld->CreateLifetimeEnd(Ptr);
+#endif
 }
 
 extern "C" CallInst *Create_Invariant_Start(IRBuilder<> *bld, Value *Ptr,
@@ -583,6 +690,14 @@ extern "C" unsigned char Does_Not_Throw(Function *fn) {
   return fn->doesNotThrow() ? 1 : 0;
 }
 
+extern "C" void Create_Fake_Use(IRBuilder<> *bld, Module *Mod, Value *Var) {
+#if LLVM_VERSION_MAJOR >= 21
+  llvm::Function *FakeUseDecl =
+      llvm::Intrinsic::getOrInsertDeclaration(Mod, llvm::Intrinsic::fake_use);
+  bld->CreateCall(FakeUseDecl, {Var});
+#endif
+}
+
 extern "C" void Set_Does_Not_Throw(Function *fn) {
   return fn->setDoesNotThrow();
 }
@@ -664,6 +779,115 @@ extern "C" void Initialize_LLVM(void) {
   InitializeAllAsmPrinters();
 }
 
+// Container for Clang's target information and any data that it references.
+struct ClangTargetInfo {
+  // The TargetInfo gets only a reference to the options (a pointer before LLVM
+  // 21), so we need to hold on to them.
+  //
+  // ??? When we drop support for LLVM versions before 21, we can turn this
+  // field into a value instead of a pointer because recent versions of
+  // TargetInfo take it by reference, not as std::shared_ptr.
+  std::shared_ptr<clang::TargetOptions> Options;
+
+  // The DiagnosticOptions are passed to the DiagnosticsEngine (below) by
+  // reference, so we need to retain them.
+#if LLVM_VERSION_MAJOR < 21
+  IntrusiveRefCntPtr<DiagnosticOptions> DiagOpts;
+#else
+  DiagnosticOptions DiagOpts;
+#endif
+
+  // The DiagnosticsEngine class doesn't have a default initializer and can't
+  // be moved, so we store it inside std::optional.
+  std::optional<DiagnosticsEngine> Diags;
+
+  TargetInfo *Info;
+};
+
+// The kinds of asm constraints that we're interested in. Note the matching Ada
+// definition in gnatllvm-wrapper.ads.
+enum Asm_Constraint_Kind {
+  Invalid_Constraint = -1,
+  Value_Constraint = 0,
+  Memory_Constraint = 1,
+  Read_Write_Constraint = 2
+};
+
+extern "C" Asm_Constraint_Kind
+Classify_Asm_Constraint(ClangTargetInfo *CTI, const char *Constraint,
+                        const char *OutputConstraint, bool IsOutput) {
+  TargetInfo::ConstraintInfo Info(Constraint, "");
+  if (IsOutput) {
+    if (!CTI->Info->validateOutputConstraint(Info))
+      return Invalid_Constraint;
+    if (Info.isReadWrite())
+      return Read_Write_Constraint;
+  } else {
+    SmallVector<TargetInfo::ConstraintInfo, 1> Outputs;
+    if (*OutputConstraint) {
+      Outputs.emplace_back(OutputConstraint, "");
+      if (!CTI->Info->validateOutputConstraint(Outputs.back()))
+        return Invalid_Constraint;
+    }
+    if (!CTI->Info->validateInputConstraint(Outputs, Info))
+      return Invalid_Constraint;
+  }
+
+  return Info.allowsMemory() && !Info.allowsRegister() ? Memory_Constraint
+                                                       : Value_Constraint;
+}
+
+extern "C" ClangTargetInfo *Get_Target_Info(const char *TargetTriple,
+                                            const char *CPU, const char *ABI,
+                                            const char *Features) {
+  auto Result = std::make_unique<ClangTargetInfo>();
+
+  Result->Options = std::make_shared<clang::TargetOptions>();
+  Result->Options->Triple = TargetTriple;
+
+  // "generic" is GNAT-LLVM's default CPU, but some Clang targets (such as
+  // AVR and MSP430) don't know it and then make no TargetInfo.
+  if (strcmp(CPU, "generic") != 0)
+    Result->Options->CPU = CPU;
+  Result->Options->ABI = ABI;
+
+  std::string FeatureString = Features;
+  if (!FeatureString.empty()) {
+    SmallVector<StringRef, 16> FeatureVector;
+    SplitString(FeatureString, FeatureVector, ",");
+    for (const auto F : FeatureVector)
+      Result->Options->FeaturesAsWritten.push_back(F.str());
+  }
+
+  // The Clang API requires us to provide a handler for diagnostic messages
+  // emitted during the operation. It owns the handler, and the DiagnosticIDs
+  // are reference-counted, so there's no need to keep either of them alive
+  // explicitly.
+  //
+  // ??? Use a real diagnostics consumer if we ever get an error from Clang.
+  IntrusiveRefCntPtr<DiagnosticIDs> DiagID(new DiagnosticIDs());
+#if LLVM_VERSION_MAJOR < 21
+  Result->DiagOpts = new DiagnosticOptions();
+  Result->Diags.emplace(DiagID, &*Result->DiagOpts, new IgnoringDiagConsumer());
+#else
+  Result->Diags.emplace(DiagID, Result->DiagOpts, new IgnoringDiagConsumer());
+#endif
+
+  // Finally, we can create the TargetInfo structure.
+#if LLVM_VERSION_MAJOR < 21
+  Result->Info = TargetInfo::CreateTargetInfo(*Result->Diags, Result->Options);
+#else
+  Result->Info = TargetInfo::CreateTargetInfo(*Result->Diags, *Result->Options);
+#endif
+
+  if (Result->Info == nullptr)
+    return nullptr;
+
+  // Leak our heap-allocated result structure to the Ada caller, which is going
+  // to own it from this point on.
+  return Result.release();
+}
+
 // Description of C type properties to pass to Ada. Unless otherwise noted,
 // sizes are in bits.
 struct Target_C_Type_Info {
@@ -685,58 +909,16 @@ struct Target_C_Type_Info {
   unsigned MaximumAlignmentBytes;
   unsigned RegisterSize;
   unsigned SystemAllocatorAlignment;
+  unsigned StrictAlignment;
 };
 
-extern "C" void Get_Target_C_Types(const char *TargetTriple, const char *CPU,
-                                   const char *ABI, const char *Features,
+extern "C" void Get_Target_C_Types(ClangTargetInfo *CTI,
                                    Target_C_Type_Info *Result, int Emit_C,
                                    unsigned char *success) {
   *Result = {};
   *success = 0;
 
-  auto Options = std::make_shared<clang::TargetOptions>();
-  Options->Triple = TargetTriple;
-
-  std::string CPUString = CPU;
-  if (CPUString != "generic") // GNAT-LLVM's default CPU, unknown to LLVM
-    Options->CPU = CPU;
-
-  std::string FeatureString = Features;
-  if (!FeatureString.empty()) {
-    SmallVector<StringRef, 16> FeatureVector;
-    SplitString(FeatureString, FeatureVector, ",");
-    for (const auto F : FeatureVector)
-      Options->Features.push_back(F.str());
-  }
-
-  // The Clang API requires us to provide a handler for diagnostic messages
-  // emitted during the operation.
-  //
-  // ??? Use a real diagnostics consumer if we ever get an error from Clang.
-  IntrusiveRefCntPtr<DiagnosticIDs> DiagID(new DiagnosticIDs());
-#if LLVM_VERSION_MAJOR < 21
-  IntrusiveRefCntPtr<DiagnosticOptions> DiagOpts = new DiagnosticOptions();
-  DiagnosticsEngine Diags(DiagID, &*DiagOpts, new IgnoringDiagConsumer());
-#else
-  DiagnosticOptions DiagOpts;
-  DiagnosticsEngine Diags(DiagID, DiagOpts, new IgnoringDiagConsumer());
-#endif
-
-  // Finally, we can create the TargetInfo structure.
-#if LLVM_VERSION_MAJOR < 21
-  std::unique_ptr<TargetInfo> Info(
-      TargetInfo::CreateTargetInfo(Diags, Options));
-#else
-  std::unique_ptr<TargetInfo> Info(
-      TargetInfo::CreateTargetInfo(Diags, *Options));
-#endif
-
-  std::string ABIString = ABI;
-  if (!ABIString.empty())
-    Info->setABI(ABIString);
-
-  if (Info == nullptr)
-    return;
+  auto Info = CTI->Info;
 
   Result->PointerSize = Info->getPointerWidth(LangAS::Default);
   Result->CharSize = Info->getCharWidth();
@@ -764,12 +946,7 @@ extern "C" void Get_Target_C_Types(const char *TargetTriple, const char *CPU,
   Result->MaximumAlignmentBytes = Info->getSuitableAlign() / 8;
   Result->RegisterSize = Info->getRegisterWidth();
   Result->SystemAllocatorAlignment = Info->getNewAlign() / 8;
-
-  // For Linux on x86, we know that the allocated memory is even more strictly
-  // aligned than what LLVM thinks.
-  Triple TT(TargetTriple);
-  if (TT.getArch() == Triple::x86 && TT.isOSLinux())
-    Result->SystemAllocatorAlignment = 16;
+  Result->StrictAlignment = !Info->hasUnalignedAccess();
 
   *success = 1;
 }
@@ -1262,9 +1439,9 @@ LLVM_Optimize_Module(Module *M, TargetMachine *TM, int CodeOptLevel,
                      bool LoopVectorization, bool SLPVectorization,
                      bool MergeFunctions, bool PrepareForThinLTO,
                      bool PrepareForLTO, bool RerollLoops, bool EnableFuzzer,
-                     bool EnableAddressSanitizer, const char *SanCovAllowList,
-                     const char *SanCovIgnoreList, const char **PassPluginNames,
-                     char **ErrorMessage) {
+                     bool EnableAddressSanitizer, bool EnableHWAddressSanitizer,
+                     const char *SanCovAllowList, const char *SanCovIgnoreList,
+                     const char **PassPluginNames, char **ErrorMessage) {
   // This code is derived from EmitAssemblyWithNewPassManager in clang
 
   std::optional<PGOOptions> PGOOpt;
@@ -1275,6 +1452,13 @@ LLVM_Optimize_Module(Module *M, TargetMachine *TM, int CodeOptLevel,
                              : CodeOptLevel == 2 ? OptimizationLevel::O2
                              : CodeOptLevel == 3 ? OptimizationLevel::O3
                                                  : OptimizationLevel::O0);
+  // LLVM 23 removed the Os pipeline. For -Os, use the O2 pipeline with
+  // the optsize attribute.
+#if LLVM_VERSION_MAJOR < 23
+  if (CodeOptLevel == 2 && SizeOptLevel == 1)
+    Level = OptimizationLevel::Os;
+#endif
+
   PTO.LoopUnrolling = UnrollLoops;
   PTO.LoopInterleaving = UnrollLoops;
   PTO.LoopVectorization = LoopVectorization;
@@ -1349,12 +1533,20 @@ LLVM_Optimize_Module(Module *M, TargetMachine *TM, int CodeOptLevel,
           if (SanCovIgnoreList != nullptr)
             IgnoreListFiles.push_back(SanCovIgnoreList);
 
+#if LLVM_VERSION_MAJOR < 22
           MPM.addPass(SanitizerCoveragePass(CoverageOpts, AllowListFiles,
                                             IgnoreListFiles));
+#else
+          MPM.addPass(SanitizerCoveragePass(CoverageOpts, nullptr,
+                                            AllowListFiles, IgnoreListFiles));
+#endif
         }
 
         if (EnableAddressSanitizer)
           MPM.addPass(AddressSanitizerPass(AddressSanitizerOptions()));
+
+        if (EnableHWAddressSanitizer)
+          MPM.addPass(HWAddressSanitizerPass(HWAddressSanitizerOptions()));
       });
 
   ModulePassManager MPM;
@@ -1410,6 +1602,21 @@ extern "C" Value *Get_Float_From_Words_And_Exp(LLVMContext *Context, Type *T,
   Initial.convertFromAPInt(LongInt, false, APFloat::rmTowardZero);
   auto Result = scalbn(Initial, Exp, APFloat::rmTowardZero);
   return ConstantFP::get(*Context, Result);
+}
+
+extern "C" bool Const_Int_Fits_In_LLI(Value *V) {
+  // Mirror the condition under which APInt::getSExtValue is defined
+  return cast<ConstantInt>(V)->getValue().getSignificantBits() <= 64;
+}
+
+extern "C" bool Const_Int_Fits_In_ULL(Value *V) {
+  // Mirror the condition under which APInt::getZExtValue is defined
+  return cast<ConstantInt>(V)->getValue().getActiveBits() <= 64;
+}
+
+extern "C" void Get_Const_Int_Words(Value *V, uint64_t Words[]) {
+  const APInt &Val = cast<ConstantInt>(V)->getValue();
+  memcpy(Words, Val.getRawData(), Val.getNumWords() * sizeof(uint64_t));
 }
 
 extern "C" Value *Pred_FP(LLVMContext *Context, Type *T, Value *Val) {
@@ -1574,21 +1781,21 @@ extern "C" void Insert_At_Block_End(Instruction *I, BasicBlock *BB,
 }
 
 extern "C" AllocaInst *Insert_Alloca_Before(Type *Ty, Instruction *Before) {
-  auto Inst = new AllocaInst(Ty, 0, "", Before);
+  auto Inst = new AllocaInst(Ty, 0, "", Before->getIterator());
   Inst->setDebugLoc(Before->getDebugLoc());
   return Inst;
 }
 
 extern "C" LoadInst *Insert_Load_Before(Type *Ty, Value *Ptr,
                                         Instruction *Before) {
-  auto Inst = new LoadInst(Ty, Ptr, "", Before);
+  auto Inst = new LoadInst(Ty, Ptr, "", Before->getIterator());
   Inst->setDebugLoc(Before->getDebugLoc());
   return Inst;
 }
 
 extern "C" void Insert_Store_Before(Value *Val, Value *Ptr,
                                     Instruction *Before) {
-  auto Inst = new StoreInst(Val, Ptr, Before);
+  auto Inst = new StoreInst(Val, Ptr, Before->getIterator());
   Inst->setDebugLoc(Before->getDebugLoc());
 }
 
@@ -1664,6 +1871,22 @@ extern "C" void Enable_Frame_Pointers(Module *M) {
   M->setFramePointer(FramePointerKind::All);
 }
 
+extern "C" bool Enable_Branch_Protection(Module *M, ClangTargetInfo *CTI) {
+  if (!CTI->Info->checkCFProtectionBranchSupported(*CTI->Diags))
+    return false;
+
+  M->addModuleFlag(Module::Warning, "cf-protection-branch", 1);
+  return true;
+}
+
+extern "C" bool Enable_Return_Protection(Module *M, ClangTargetInfo *CTI) {
+  if (!CTI->Info->checkCFProtectionReturnSupported(*CTI->Diags))
+    return false;
+
+  M->addModuleFlag(Module::Warning, "cf-protection-return", 1);
+  return true;
+}
+
 extern "C" bool Has_Default_PIE(const char *Target) {
   Triple TargetTriple(Target);
 
@@ -1680,6 +1903,22 @@ extern "C" bool Has_SEH(const char *Target) {
   return TargetTriple.isOSWindows() &&
          (TargetTriple.getArch() == Triple::x86_64 ||
           TargetTriple.getArch() == Triple::aarch64);
+}
+
+extern "C" bool Has_Call_Graph_Section(const char *Target) {
+  // LLVM can only emit a .llvm.callgraph section into an ELF object:
+  // MCObjectFileInfo leaves CallGraphSection null for every other object
+  // format and AsmPrinter::emitCallGraphSection dereferences it.
+  return Triple(Target).isOSBinFormatELF();
+}
+
+extern "C" bool Has_HW_Address_Sanitizer(const char *Target) {
+  Triple TargetTriple(Target);
+
+  return (TargetTriple.getArch() == Triple::x86_64 ||
+          TargetTriple.getArch() == Triple::aarch64 ||
+          TargetTriple.getArch() == Triple::riscv64) &&
+         (TargetTriple.isOSLinux() || TargetTriple.isOSUnknown());
 }
 
 extern "C" bool Needs_Frame_Pointers(const char *Target) {
@@ -1732,6 +1971,15 @@ extern "C" bool Wasm_EH_Encoding_Valid(void) {
          strcmp(e, "exnref") == 0;
 }
 
+extern "C" bool Is_x86_Family(const char *Target) {
+  return Triple(Target).isX86();
+}
+
+extern "C" bool Is_Windows(const char *Target) {
+  Triple TargetTriple(Target);
+  return TargetTriple.isOSWindows();
+}
+
 extern "C" const char *Get_Personality_Function_Name(const char *Target) {
   // WebAssembly native EH: the IR personality slot MUST be named
   // __gxx_wasm_personality_v0.  LLVM's WasmEHPrepare pass hard-requires this
@@ -1773,8 +2021,60 @@ Recreate_Target_Machine_With_Wasm_EH(TargetMachine *Old) {
       std::optional<CodeModel::Model>(Old->getCodeModel()), Old->getOptLevel());
 }
 
+// Add the features to the extension set.
+static void ProcessAArch64Features(StringRef Features,
+                                   AArch64::ExtensionSet &Extensions) {
+  if (Features.empty())
+    return;
+
+  SmallVector<StringRef, 8> FeatureSplit;
+  Features.split(FeatureSplit, "+", /*MaxSplit=*/-1,
+                 /*KeepEmpty=*/false);
+
+  for (auto const Feature : FeatureSplit) {
+    if (Feature == "neon" || Feature == "noneon") {
+      errs() << "warning: [no]neon is not accepted as modifier, please use "
+                "[no]simd instead\n";
+      continue;
+    }
+
+    if (!Extensions.parseModifier(Feature))
+      errs() << "warning: ignoring unsupported feature " << Feature << "\n";
+  }
+}
+
+static StringRef getRISCVArch(const Triple &T, StringRef Arch, StringRef CPU,
+                              StringRef ABI) {
+  // Inspired by riscv::getRISCVArch in
+  // clang/lib/Driver/ToolChains/Arch/RISCV.cpp.
+
+  // Use the explicitly specified arch, if any.
+  if (!Arch.empty())
+    return Arch;
+
+  // If no target architecture has been specified, derive it from the CPU.
+  if (StringRef ArchFromCPU = RISCV::getMArchFromMcpu(CPU);
+      !ArchFromCPU.empty())
+    return ArchFromCPU;
+
+  // Next, try to get the arch from the ABI.
+  if (ABI.equals_insensitive("ilp32e"))
+    return "rv32e";
+  if (ABI.equals_insensitive("lp64e"))
+    return "rv64e";
+  if (ABI.starts_with_insensitive("ilp32"))
+    return "rv32imafdc";
+  if (ABI.starts_with_insensitive("lp64"))
+    return "rv64imafdc";
+
+  // If we still don't have an architecture, choose a default based on the
+  // triple.
+  return (T.getOS() == Triple::UnknownOS) ? "rv64imac" : "rv64imafdc";
+}
+
 extern "C" char *Get_Features(const char *TargetTriple, const char *Arch,
-                              const char *CPU) {
+                              const char *CPU, const char *ABI,
+                              int EnableExperimentalExtensions) {
   // This is a simplified version of Clang's tools::getTargetFeatures (see
   // clang/lib/Driver/ToolChains/CommonArgs.cpp), adapted to the arguments that
   // we have available and the defaults that we set during option parsing.
@@ -1807,10 +2107,19 @@ extern "C" char *Get_Features(const char *TargetTriple, const char *Arch,
     return nullptr;
 
   case Triple::aarch64: {
-    // Here we replicate relevant parts of Clang's aarch64::getAArch64Features
-    // (see clang/lib/Driver/ToolChains/Arch/AArch64.cpp).
+    // Here we replicate relevant parts of Clang's
+    // aarch64::getAArch64TargetFeatures (see
+    // clang/lib/Driver/ToolChains/Arch/AArch64.cpp).
 
+    StringRef TargetCPU = CPU;
+
+    AArch64::ExtensionSet Extensions;
     std::vector<StringRef> Features;
+    StringRef ArchFeatures, CPUFeatures;
+
+    // The -mcpu option value has the format "cpu+feature1+feature2", so
+    // first split the CPU from the list of features.
+    auto const CPUSplit = TargetCPU.split("+");
 
     // Like Clang, enable the Cortex-A53 erratum 835769 workaround by default
     // on Android and OHOS, and on Fuchsia unless the CPU is known not to be
@@ -1818,51 +2127,53 @@ extern "C" char *Get_Features(const char *TargetTriple, const char *Arch,
     // the features given on the command line come after these.
     bool Erratum = T.isAndroid() || T.isOHOSFamily() ||
                    (T.isOSFuchsia() &&
-                    (StringRef(CPU) == "generic" ||
-                     StringRef(CPU) == "cortex-a53" || StringRef(CPU).empty()));
-
-    // Clang enables NEON by default, so we do the same.
-    Features.push_back("+neon");
+                    (CPUSplit.first == "generic" ||
+                     CPUSplit.first == "cortex-a53" || CPUSplit.first.empty()));
 
     auto ArchLowerCase = StringRef(Arch).lower();
-    if (ArchLowerCase.empty()) {
+    if (ArchLowerCase.empty() && TargetCPU == "generic") {
       // Clang defaults to ARMv8-A if the user hasn't specified a CPU either,
       // so let's do the same.
-      if (StringRef(CPU) == "generic")
-        ArchLowerCase = "armv8-a";
-      else
-        // ??? Clang can also derive the list of features from -mcpu (which only
-        // happens if -march isn't specified); we may want to do the same here.
+      ArchLowerCase = "armv8-a";
+    }
+
+    if (ArchLowerCase.size()) {
+      // The -march option value has the format
+      // "architecture+feature1+feature2", so first split the architecture from
+      // the list of features.
+      auto const ArchSplit = StringRef(ArchLowerCase).split("+");
+      auto const ArchInfo = AArch64::parseArch(ArchSplit.first);
+
+      if (ArchInfo == nullptr) {
+        errs() << "warning: ignoring unsupported -march value " << Arch << "\n";
         return Erratum ? strdup("+fix-cortex-a53-835769") : nullptr;
-    }
-
-    // The -march option value has the format
-    // "architecture+feature1+feature2", so first split the architecture from
-    // the list of features.
-    auto const ArchSplit = StringRef(ArchLowerCase).split("+");
-    auto const ArchInfo = AArch64::parseArch(ArchSplit.first);
-
-    if (ArchInfo == nullptr) {
-      errs() << "warning: ignoring unsupported -march value " << Arch << "\n";
-      return nullptr;
-    }
-
-    Features.push_back(ArchInfo->ArchFeature);
-
-    // Now process the user-specified additional features, if any.
-    if (!ArchSplit.second.empty()) {
-      SmallVector<StringRef, 8> FeatureSplit;
-      ArchSplit.second.split(FeatureSplit, "+", /*MaxSplit=*/-1,
-                             /*KeepEmpty=*/false);
-
-      for (auto const Feature : FeatureSplit) {
-        auto const FeatureName = AArch64::getArchExtFeature(Feature);
-        if (!FeatureName.empty())
-          Features.push_back(FeatureName);
-        else
-          errs() << "warning: ignoring unsupported feature " << Feature << "\n";
       }
+
+      Extensions.addArchDefaults(*ArchInfo);
+      ProcessAArch64Features(ArchSplit.second, Extensions);
     }
+
+    // Only derive features from the CPU if we don't have an arch (default or
+    // user-specified).
+    if (ArchLowerCase.empty()) {
+      auto const CPUInfo = AArch64::parseCpu(CPUSplit.first);
+
+      if (!CPUInfo) {
+        errs() << "warning: ignoring unsupported -mcpu value " << TargetCPU
+               << "\n";
+        return Erratum ? strdup("+fix-cortex-a53-835769") : nullptr;
+      }
+
+      Extensions.addCPUDefaults(*CPUInfo);
+    }
+
+    // Always process features appended to the CPU, if any.
+    ProcessAArch64Features(CPUSplit.second, Extensions);
+
+    // ??? In Clang, -mgeneral-regs-only disables all floating-point features
+    // via Extensions.disable(AArch64::AEK_FP).
+
+    Extensions.toLLVMFeatureList(Features);
 
     if (Erratum)
       Features.push_back("+fix-cortex-a53-835769");
@@ -1872,42 +2183,140 @@ extern "C" char *Get_Features(const char *TargetTriple, const char *Arch,
 
     return strdup(join(Features, ",").c_str());
   }
+
+  case Triple::riscv64: {
+    // This part is based on Clang's riscv::getRISCVTargetFeatures (see
+    // clang/lib/Driver/ToolChains/Arch/RISCV.cpp).
+
+    StringRef TargetArch = getRISCVArch(T, Arch, CPU, ABI);
+    std::vector<StringRef> Features;
+
+    auto ISAInfo =
+        RISCVISAInfo::parseArchString(TargetArch, EnableExperimentalExtensions);
+    if (!ISAInfo) {
+      handleAllErrors(ISAInfo.takeError(), [&](StringError &ErrMsg) {
+        errs() << "warning: unsupported -march value " << Arch << "\n";
+      });
+
+      return nullptr;
+    }
+
+    std::vector<std::string> ISAFeatures = (*ISAInfo)->toFeatures(true, false);
+    for (const std::string &Feature : ISAFeatures)
+      Features.push_back(Feature);
+
+    if (EnableExperimentalExtensions)
+      Features.push_back("+experimental");
+
+    if (RISCV::hasFastScalarUnalignedAccess(CPU))
+      Features.push_back("+unaligned-scalar-mem");
+    if (RISCV::hasFastVectorUnalignedAccess(CPU))
+      Features.push_back("+unaligned-vector-mem");
+
+    // Clang sets -mrelax by default, so we do the same.
+    Features.push_back("+relax");
+
+    return strdup(join(Features, ",").c_str());
+  }
   }
 }
 
 extern "C" const char *Get_Target_Default_CPU(const char *TargetTriple) {
   // Select a default CPU for a given target triple.
   //
-  // For now do that only for x86 triples, but this might get extended later.
-  //
   // If not selected explicitly, set the same default CPU as Clang does.
   // Consistency with Clang is generally useful, and on x86 in particular,
   // the choice of CPU results in selection of features.
   // In this case the use of SSE rather than x87 for floating point
   // operations improves rounding behavior.
-  //
-  // Return "generic" for anything else than x86.
 
   Triple T(TargetTriple);
 
   switch (T.getArch()) {
   default:
     return "generic";
-  case llvm::Triple::x86_64:
+  case Triple::riscv32:
+    return "generic-rv32";
+  case Triple::riscv64:
+    return "generic-rv64";
+  case Triple::x86_64:
     return "x86-64";
-  case llvm::Triple::x86:
+  case Triple::x86:
     return "pentium4";
   }
 }
 
-extern "C" unsigned Get_Default_Address_Space(const DataLayout &DL) {
-  return DL.getDefaultGlobalsAddressSpace();
+extern "C" const char *Get_Normalized_CPU_Name(const char *TargetTriple,
+                                               const char *CPU) {
+  // This function is modeled after tools::getCPUName in
+  // clang/lib/Driver/ToolChains/CommonArgs.cpp.
+
+  Triple T(TargetTriple);
+
+  switch (T.getArch()) {
+  default:
+    return nullptr;
+  case Triple::aarch64: {
+    // Strip features appended to the CPU name, then resolve aliases.
+    return strdup(
+        AArch64::resolveCPUAlias(StringRef(CPU).split("+").first.lower())
+            .str()
+            .c_str());
+  }
+  }
 }
 
-extern "C" void Set_Absolute_Address(LLVMContext &Ctx, Value *V, Value *Addr) {
-  cast<GlobalObject>(V)->setMetadata(
-      LLVMContext::MD_absolute_symbol,
-      MDNode::get(Ctx, {ValueAsMetadata::get(Addr)}));
+extern "C" const char *Get_Target_Default_ABI(const char *TargetTriple,
+                                              const char *Arch,
+                                              const char *CPU) {
+  Triple T(TargetTriple);
+
+  // Collect the result in a std::string and strdup it at the end because when
+  // we get a StringRef we can't guarantee that it points to null-terminated
+  // memory.
+  std::string Result{""};
+
+  switch (T.getArch()) {
+  default:
+    break;
+  case Triple::riscv32:
+  case Triple::riscv64: {
+    // Inspired by riscv::getRISCVABI in
+    // clang/lib/Driver/ToolChains/Arch/RISCV.cpp.
+
+    // Assuming that we wouldn't be called if the user had specified an ABI
+    // explicitly, try to derive the ABI from the architecture.
+    StringRef TargetArch = getRISCVArch(T, Arch, CPU, StringRef{});
+    auto ParseResult = RISCVISAInfo::parseArchString(TargetArch, true);
+    if (!llvm::errorToBool(ParseResult.takeError())) {
+      Result = (*ParseResult)->computeDefaultABI();
+      break;
+    }
+
+    // Use a default ABI based on the triple as a last resort.
+    if (T.isRISCV32()) {
+      if (T.getOS() == llvm::Triple::UnknownOS) {
+        Result = "ilp32";
+      } else {
+        Result = "ilp32d";
+      }
+    } else {
+      if (T.getOS() == llvm::Triple::UnknownOS) {
+        Result = "lp64";
+      } else {
+        Result = "lp64d";
+      }
+    }
+
+    break;
+  }
+  }
+
+  return strdup(Result.c_str());
+}
+
+extern "C" unsigned Get_Default_Address_Space(const DataLayout &DL) {
+  return DL.getDefaultGlobalsAddressSpace();
 }
 
 extern "C" bool Need_Enable_Execute_Stack(const char *Target) {
@@ -1943,6 +2352,196 @@ extern "C" void Set_TLS_Options(TargetMachine *TM, int EmulatedTLS,
       EmulatedTLS < 0 ? T.hasDefaultEmulatedTLS() : EmulatedTLS != 0;
   TM->Options.EnableTLSDESC =
       TLSDescriptors < 0 ? T.hasDefaultTLSDESC() : TLSDescriptors != 0;
+}
+
+extern "C" void Enable_Call_Graph_Section(TargetMachine *TM) {
+#ifdef GNAT_LLVM_HAVE_EMIT_CALL_GRAPH_SECTION
+  TM->Options.EmitCallGraphSection = 1;
+#else
+  errs() << "warning: call-graph section unsupported in this version of LLVM\n";
+#endif
+}
+
+extern "C" void Enable_Stack_Size_Section(TargetMachine *TM) {
+  TM->Options.EmitStackSizeSection = 1;
+}
+
+extern "C" void Enable_Function_Sections(TargetMachine *TM) {
+  TM->Options.FunctionSections = 1;
+}
+
+extern "C" void Enable_Data_Sections(TargetMachine *TM) {
+  TM->Options.DataSections = 1;
+}
+
+// The front-end call-graph info file. GCC's toplev opens this stream before
+// invoking gnat1, and Exp_CG.Generate_CG_Output writes the dispatching-call
+// edges and the tagged-type "class{}" declarations to it. gnat-llvm has no
+// toplev, so the two routines below open it and read it back, and
+// GNATLLVM.Codegen.Generate_Code puts the text into an object section.
+//
+// The variable is defined in gcc_missing.c.
+extern "C" FILE *callgraph_info_file;
+
+// Open a temporary stream as the call-graph info file and return true on
+// success. Returns false, and changes nothing, if a stream is already open or
+// if the file cannot be created. The caller diagnoses both the same way.
+//
+// tmpfile is deliberate and not one of LLVM's temporary file helpers.
+// Exp_CG writes through an imported fputs, so the stream has to be a C
+// FILE *, and nothing in LLVM gives one. tmpfile also has the OS remove
+// the file on close and on abnormal termination.
+extern "C" bool gnatllvm_open_callgraph_info_file(void) {
+  if (callgraph_info_file != nullptr)
+    return false;
+
+  callgraph_info_file = tmpfile();
+
+  return callgraph_info_file != nullptr;
+}
+
+// Return everything written to the call-graph info file so far, as a string
+// allocated with strdup for the caller to free, and close the stream. An
+// empty string means a unit with no descriptors, and null means that no
+// stream was open or that the text could not be read.
+// callgraph_info_file goes back to null either way, so the later call of
+// Generate_CG_Output from gnat1drv finds no stream and does nothing.
+extern "C" char *gnatllvm_take_callgraph_info_text(void) {
+  FILE *F = callgraph_info_file;
+  callgraph_info_file = nullptr;
+
+  if (F == nullptr)
+    return nullptr;
+
+  char *Result = nullptr;
+  SmallString<0> Text;
+
+  // Generate_CG_Output has left f at the end, whereas readNativeFileToEOF
+  // reads from the current position, so we have to rewind.
+
+  if (fflush(F) == 0 && !ferror(F)) {
+    rewind(F);
+
+    if (Error E = sys::fs::readNativeFileToEOF(
+            sys::fs::convertFDToNativeFile(fileno(F)), Text))
+      consumeError(std::move(E));
+    else
+      Result = strdup(Text.c_str());
+  }
+
+  fclose(F);
+
+  return Result;
+}
+
+// Metadata kind used to tag an indirect/dispatching call with its source
+// location ("file:line:col").  The tag is attached at code-generation time
+// (when the location is known) and survives inlining, so the post-optimization
+// walk below can attribute the call to whatever function ends up containing it.
+static const char *const CG_Loc_Kind = "gnat.cg.loc";
+
+// Tag an indirect/dispatching call instruction with its source location.  A
+// no-op on anything that is not an indirect call.
+extern "C" void Set_Indirect_Call_Location(LLVMValueRef CallRef,
+                                           const char *File, int Line,
+                                           int Col) {
+  CallBase *CB = dyn_cast_or_null<CallBase>(unwrap(CallRef));
+  if (!CB || !CB->isIndirectCall())
+    return;
+  LLVMContext &Ctx = CB->getContext();
+  std::string Loc = std::string(File ? File : "") + ":" + std::to_string(Line) +
+                    ":" + std::to_string(Col);
+  CB->setMetadata(CG_Loc_Kind, MDNode::get(Ctx, MDString::get(Ctx, Loc)));
+}
+
+// Walk the optimized module and produce one "__indirect_call" edge for every
+// call that is still an indirect call there. This resolves dispatch even when
+// the source-level caller was inlined. The result is the VCG text, allocated
+// with strdup for the caller to free, or null when the module has no
+// indirect call.
+//
+// An untagged indirect call is emitted without a "label:", which is what GCC
+// writes for a statement with no location, and GNAT Stack then reports an
+// unresolved indirect call.
+extern "C" char *Get_Indirect_Call_Edges(LLVMModuleRef ModRef) {
+  Module *M = unwrap(ModRef);
+  unsigned KindID = M->getContext().getMDKindID(CG_Loc_Kind);
+  std::string Buf;
+  for (Function &Fn : *M)
+    for (BasicBlock &BB : Fn)
+      for (Instruction &I : BB) {
+        CallBase *CB = dyn_cast<CallBase>(&I);
+        if (CB == nullptr || !CB->isIndirectCall())
+          continue;
+
+        // The placeholder node for the edges' common target. This is what
+        // GCC does (dump_final_node_vcg_start in gcc/toplev.cc), printed once
+        // per unit that has an indirect call, "shape : ellipse" meaning
+        // "referenced but not defined here". GNATStack parses the line and
+        // throws it away, so we emit it for parity with GCC's output and for
+        // any other reader of the format.
+
+        if (Buf.empty())
+          Buf = "node: { title: \"__indirect_call\" label: \"Indirect Call "
+                "Placeholder\" shape : ellipse }\n";
+
+        Buf += "edge: { sourcename: \"";
+        Buf += Fn.getName().str();
+        Buf += "\" targetname: \"__indirect_call\"";
+
+        MDNode *MD = CB->getMetadata(KindID);
+        MDString *S = MD != nullptr && MD->getNumOperands() != 0
+                          ? dyn_cast<MDString>(MD->getOperand(0))
+                          : nullptr;
+        if (S != nullptr) {
+          Buf += " label: \"";
+          Buf += S->getString().str();
+          Buf += "\"";
+        }
+
+        Buf += " }\n";
+      }
+
+  if (Buf.empty())
+    return nullptr;
+
+  return strdup(Buf.c_str());
+}
+
+// Append Text to the module as the whole content of the named section, using
+// module-level inline assembly.  The linker then concatenates the sections of
+// every object it links, so a linked binary carries the blocks of exactly the
+// units it contains.
+//
+// Text is emitted as a .byte list rather than with .ascii: it contains quotes
+// and backslashes, and a .byte list has no quoting rules to get wrong.  We use
+// .pushsection/.popsection and not .section/.previous because module-level
+// assembly is emitted before any function, so there is no previous section to
+// return to. We give no section type: SHT_PROGBITS is what the assembler
+// defaults to.
+extern "C" void Append_Section_Data(LLVMModuleRef ModRef, const char *Section,
+                                    const char *Text) {
+  if (Section == nullptr || Text == nullptr || *Text == '\0')
+    return;
+
+  std::string Asm = "\t.pushsection\t";
+  Asm += Section;
+  Asm += ",\"\"\n";
+
+  unsigned Count = 0;
+  for (const char *P = Text; *P != '\0'; ++P) {
+    Asm += (Count % 16 == 0 ? "\t.byte\t" : ",");
+    Asm += utostr((unsigned char)*P);
+
+    if (++Count % 16 == 0)
+      Asm += "\n";
+  }
+
+  if (Count % 16 != 0)
+    Asm += "\n";
+
+  Asm += "\t.popsection\n";
+  unwrap(ModRef)->appendModuleInlineAsm(Asm);
 }
 
 extern "C" void Create_And_Insert_Label(LLVMDIBuilderRef Builder,
@@ -2007,21 +2606,48 @@ extern "C" MDNode *Create_Array_Type_With_Name(
 }
 
 extern "C" Metadata *Constant_As_Metadata(LLVMContext *Context,
-                                          MDBuilder *MDHelper,
+                                          MDBuilder *MDHelper, bool IsNegative,
                                           unsigned NumWords,
                                           const uint64_t Words[]) {
   auto Result = APInt(NumWords * 64, {Words, NumWords});
+  // We know the words represent a positive value.  So, if the sign
+  // bit is set, we need some extra precision.
+  if (Result.isSignBitSet())
+    Result = Result.zext(Result.getBitWidth() + 1);
+  if (IsNegative)
+    Result.negate();
   return MDHelper->createConstant(ConstantInt::get(*Context, Result));
 }
 
-extern "C" MDNode *Create_Binary_Fixed_Point_Type(LLVMDIBuilderRef Builder,
-                                                  const char *Name,
-                                                  uint64_t Size,
-                                                  uint32_t AlignInBits,
-                                                  bool IsUnsigned, int Factor) {
+extern "C" Metadata *Create_Enumerator(LLVMDIBuilderRef Builder,
+                                       const char *Name, bool IsNegative,
+                                       unsigned NumWords,
+                                       const uint64_t Words[]) {
+  auto Value = APInt(NumWords * 64, {Words, NumWords});
+  // We know the words represent a positive value.  So, if the sign
+  // bit is set, we need some extra precision.
+  if (Value.isSignBitSet())
+    Value = Value.zext(Value.getBitWidth() + 1);
+  if (IsNegative)
+    Value.negate();
+  return unwrap(Builder)->createEnumerator({Name, strlen(Name)},
+                                           APSInt(Value, !IsNegative));
+}
+
+extern "C" MDNode *Create_Binary_Fixed_Point_Type(
+    LLVMDIBuilderRef Builder, const char *Name, const char *FullName,
+    LLVMMetadataRef File, unsigned LineNo, LLVMMetadataRef Scope, uint64_t Size,
+    uint32_t AlignInBits, bool IsUnsigned, int Factor) {
 #ifdef GNAT_LLVM_HAVE_FIXED_POINT
+  DIScope *DS = Scope ? unwrap<DIScope>(Scope) : nullptr;
+  DIFile *DF = File ? unwrap<DIFile>(File) : nullptr;
   return unwrap(Builder)->createBinaryFixedPointType(
-      Name, Size, AlignInBits,
+#ifdef GNAT_LLVM_HAVE_BASIC_TYPE_SCOPE
+      Name, DF, LineNo, DS,
+#else
+      FullName,
+#endif // GNAT_LLVM_HAVE_BASIC_TYPE_SCOPE
+      Size, AlignInBits,
       IsUnsigned ? dwarf::DW_ATE_unsigned_fixed : dwarf::DW_ATE_signed_fixed,
       DINode::FlagZero, Factor);
 #else
@@ -2031,13 +2657,20 @@ extern "C" MDNode *Create_Binary_Fixed_Point_Type(LLVMDIBuilderRef Builder,
 #endif // GNAT_LLVM_HAVE_FIXED_POINT
 }
 
-extern "C" MDNode *
-Create_Decimal_Fixed_Point_Type(LLVMDIBuilderRef Builder, const char *Name,
-                                uint64_t Size, uint32_t AlignInBits,
-                                bool IsUnsigned, int Factor) {
+extern "C" MDNode *Create_Decimal_Fixed_Point_Type(
+    LLVMDIBuilderRef Builder, const char *Name, const char *FullName,
+    LLVMMetadataRef File, unsigned LineNo, LLVMMetadataRef Scope, uint64_t Size,
+    uint32_t AlignInBits, bool IsUnsigned, int Factor) {
 #ifdef GNAT_LLVM_HAVE_FIXED_POINT
+  DIScope *DS = Scope ? unwrap<DIScope>(Scope) : nullptr;
+  DIFile *DF = File ? unwrap<DIFile>(File) : nullptr;
   return unwrap(Builder)->createDecimalFixedPointType(
-      Name, Size, AlignInBits,
+#ifdef GNAT_LLVM_HAVE_BASIC_TYPE_SCOPE
+      Name, DF, LineNo, DS,
+#else
+      FullName,
+#endif // GNAT_LLVM_HAVE_BASIC_TYPE_SCOPE
+      Size, AlignInBits,
       IsUnsigned ? dwarf::DW_ATE_unsigned_fixed : dwarf::DW_ATE_signed_fixed,
       DINode::FlagZero, Factor);
 #else
@@ -2048,7 +2681,8 @@ Create_Decimal_Fixed_Point_Type(LLVMDIBuilderRef Builder, const char *Name,
 }
 
 extern "C" MDNode *Create_Rational_Fixed_Point_Type(
-    LLVMDIBuilderRef Builder, const char *Name, uint64_t Size,
+    LLVMDIBuilderRef Builder, const char *Name, const char *FullName,
+    LLVMMetadataRef File, unsigned LineNo, LLVMMetadataRef Scope, uint64_t Size,
     uint32_t AlignInBits, bool IsUnsigned, Metadata *Num, Metadata *Denom) {
 #ifdef GNAT_LLVM_HAVE_FIXED_POINT
   Constant *Num_C = dyn_cast<ConstantAsMetadata>(Num)->getValue();
@@ -2057,8 +2691,15 @@ extern "C" MDNode *Create_Rational_Fixed_Point_Type(
   Constant *Denom_C = dyn_cast<ConstantAsMetadata>(Denom)->getValue();
   ConstantInt *Denom_Int = dyn_cast<ConstantInt>(Denom_C);
 
+  DIScope *DS = Scope ? unwrap<DIScope>(Scope) : nullptr;
+  DIFile *DF = File ? unwrap<DIFile>(File) : nullptr;
   return unwrap(Builder)->createRationalFixedPointType(
-      Name, Size, AlignInBits,
+#ifdef GNAT_LLVM_HAVE_BASIC_TYPE_SCOPE
+      Name, DF, LineNo, DS,
+#else
+      FullName,
+#endif // GNAT_LLVM_HAVE_BASIC_TYPE_SCOPE
+      Size, AlignInBits,
       IsUnsigned ? dwarf::DW_ATE_unsigned_fixed : dwarf::DW_ATE_signed_fixed,
       DINode::FlagZero, Num_Int->getValue(), Denom_Int->getValue());
 #else
@@ -2068,29 +2709,25 @@ extern "C" MDNode *Create_Rational_Fixed_Point_Type(
 #endif // GNAT_LLVM_HAVE_FIXED_POINT
 }
 
-extern "C" void Add_Instruction_Combining_Pass(legacy::PassManager *PM) {
-  PM->add(createInstructionCombiningPass());
+extern "C" MDNode *Create_Basic_Type(LLVMDIBuilderRef Builder, const char *Name,
+                                     const char *FullName, LLVMMetadataRef File,
+                                     unsigned LineNo, LLVMMetadataRef Scope,
+                                     uint64_t Size, unsigned Encoding,
+                                     LLVMDIFlags Flags) {
+  DINode::DIFlags DIF = static_cast<DINode::DIFlags>(Flags);
+  DIScope *DS = Scope ? unwrap<DIScope>(Scope) : nullptr;
+  DIFile *DF = File ? unwrap<DIFile>(File) : nullptr;
+  return unwrap(Builder)->createBasicType(
+#ifdef GNAT_LLVM_HAVE_BASIC_TYPE_SCOPE
+      Name, DF, LineNo, DS,
+#else
+      FullName,
+#endif // GNAT_LLVM_HAVE_BASIC_TYPE_SCOPE
+      Size, Encoding, DIF);
 }
 
-extern "C" void Create_Import_Declarations(LLVMDIBuilderRef Builder,
-                                           const char *Name,
-                                           LLVMMetadataRef Comp_Unit,
-                                           LLVMMetadataRef File,
-                                           unsigned LineNo) {
-  DIScope *Scope = unwrap<DIScope>(Comp_Unit);
-
-  DIScope *Outer = Scope;
-  DIModule *Module;
-  StringRef NameRef(Name);
-  SmallVector<StringRef, 8> NameSplit;
-  NameRef.split(NameSplit, "__");
-  for (StringRef ModName : NameSplit) {
-    Module = unwrap(Builder)->createModule(Outer, ModName, {}, {});
-    Outer = Module;
-  }
-
-  unwrap(Builder)->createImportedModule(Scope, Module, unwrap<DIFile>(File),
-                                        LineNo);
+extern "C" void Add_Instruction_Combining_Pass(legacy::PassManager *PM) {
+  PM->add(createInstructionCombiningPass());
 }
 
 extern "C" bool Types_Can_Have_Function_Scope() {
@@ -2140,6 +2777,16 @@ extern "C" bool DI_Nameless_Basic_Types() {
   return false;
 #endif
 }
+
+extern "C" bool Can_Create_Expression_With_Variable() {
+#ifdef GNAT_LLVM_HAVE_DIVARIABLEEXPRESSION
+  return true;
+#else
+  return false;
+#endif
+}
+
+extern "C" uint64_t Get_DW_OP_LLVM_arg() { return llvm::dwarf::DW_OP_LLVM_arg; }
 
 extern "C" LLVMMetadataRef Create_Global_Variable_Declaration(
     LLVMDIBuilderRef Builder, LLVMMetadataRef Scope, const char *Name,
@@ -2266,6 +2913,19 @@ extern "C" LLVMMetadataRef Create_Struct_Type_Non_Constant_Size(
       DS, NameRef, DF, LineNo, SB, AlignInBits, DIF, DerF, Elems, RunTimeLang,
       VTH, UniqueRef);
   return wrap(Result);
+#else
+  // This should never be called in this situation.
+  assert(0);
+#endif
+}
+
+extern "C" LLVMMetadataRef
+Create_Expression_With_Variables(LLVMDIBuilderRef Builder, uint64_t *Expr,
+                                 size_t Expr_Len, LLVMMetadataRef *Vars,
+                                 size_t Vars_Len) {
+#ifdef GNAT_LLVM_HAVE_DIVARIABLEEXPRESSION
+  return wrap(unwrap(Builder)->createExpressionWithVariables(
+      {Expr, Expr_Len}, {unwrap(Vars), Vars_Len}));
 #else
   // This should never be called in this situation.
   assert(0);

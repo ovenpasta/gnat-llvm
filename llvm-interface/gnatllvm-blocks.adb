@@ -39,6 +39,7 @@ with GNATLLVM.Environment;  use GNATLLVM.Environment;
 with GNATLLVM.GLType;       use GNATLLVM.GLType;
 with GNATLLVM.Instructions; use GNATLLVM.Instructions;
 with GNATLLVM.MDType;       use GNATLLVM.MDType;
+with GNATLLVM.RISCV_ABI;    use GNATLLVM.RISCV_ABI;
 with GNATLLVM.Types;        use GNATLLVM.Types;
 with GNATLLVM.Utils;        use GNATLLVM.Utils;
 with GNATLLVM.Variables;    use GNATLLVM.Variables;
@@ -469,9 +470,7 @@ package body GNATLLVM.Blocks is
                                  (Subps.Table
                                     (Subp_Index (Current_Subp)).ARECnP))
             then
-               End_Parameter :=
-                 Pointer_Cast (Get_Static_Link (End_Subp),
-                               Full_GL_Type (Extra_Formals (End_Subp)));
+               End_Parameter := Get_Static_Link (End_Subp);
             end if;
 
          elsif Uses_Explicit_Activation_Record_Parameter
@@ -526,9 +525,7 @@ package body GNATLLVM.Blocks is
         and then Present (BI.At_End_Subp) and then No (BI.At_End_Parameter)
         and then Has_Activation_Record (BI.At_End_Subp)
       then
-         BI.At_End_Parameter :=
-           Pointer_Cast (Get_Static_Link (BI.At_End_Subp),
-                         Full_GL_Type (Extra_Formals (BI.At_End_Subp)));
+         BI.At_End_Parameter := Get_Static_Link (BI.At_End_Subp);
       end if;
    end Maybe_Update_At_End;
 
@@ -849,18 +846,39 @@ package body GNATLLVM.Blocks is
    function Get_Raise_Fn
      (Kind : RT_Exception_Code; Ext : Boolean := False) return GL_Value
    is
+      function Add_Raise_Function
+        (Name : String; Fn_Type : MD_Type) return GL_Value;
+      --  Declare a raise routine whose file address is followed by integers
+
       Int_MD   : constant MD_Type := Type_Of (Integer_GL_Type);
       Fun_Type : MD_Type          :=
         Fn_Ty ((1 => Address_MD, 2 => Int_MD), Void_Ty);
+
+      function Add_Raise_Function
+        (Name : String; Fn_Type : MD_Type) return GL_Value
+      is
+         Func : constant GL_Value :=
+           Add_Global_Function (Name, Fn_Type, Void_GL_Type,
+                                Can_Throw => True, Can_Return => False);
+
+      begin
+         if RISCV_ABI.Applies_To_C and then Is_A_Function (Func) then
+            for Index in 2 .. Parameter_Count (Fn_Type) loop
+               Add_Integer_Extension_Attribute
+                 (+Func, Attribute_Index_T (Index), Sign_Extension);
+            end loop;
+         end if;
+
+         return Func;
+      end Add_Raise_Function;
 
    begin
       --  If we're using a last-chance handler, that's the function we need
 
       if No_Exception_Handlers_Set then
          if No (LCH_Fn) then
-            LCH_Fn := Add_Global_Function
-              ("__gnat_last_chance_handler", Fun_Type,
-               Void_GL_Type, Can_Throw => True, Can_Return => False);
+            LCH_Fn := Add_Raise_Function ("__gnat_last_chance_handler",
+                                          Fun_Type);
          end if;
 
          return LCH_Fn;
@@ -886,9 +904,8 @@ package body GNATLLVM.Blocks is
                   pragma Assert (Standard.False);
             end case;
 
-            Rcheck_Ext_FNs (Kind) := Add_Global_Function
-              (Rcheck_Names (Kind).all & "_ext", Fun_Type, Void_GL_Type,
-               Can_Throw => True, Can_Return => False);
+            Rcheck_Ext_FNs (Kind) := Add_Raise_Function
+              (Rcheck_Names (Kind).all & "_ext", Fun_Type);
          end if;
 
          return Rcheck_Ext_FNs (Kind);
@@ -897,9 +914,8 @@ package body GNATLLVM.Blocks is
       --  function for this exception code and create one if not.
 
       elsif No (Rcheck_FNs (Kind)) then
-         Rcheck_FNs (Kind) := Add_Global_Function
-           (Rcheck_Names (Kind).all, Fun_Type,
-            Void_GL_Type, Can_Throw => True, Can_Return => False);
+         Rcheck_FNs (Kind) :=
+           Add_Raise_Function (Rcheck_Names (Kind).all, Fun_Type);
       end if;
 
       return Rcheck_FNs (Kind);
@@ -1447,11 +1463,8 @@ package body GNATLLVM.Blocks is
          Exc   : GL_Value;
          --  The address of the exception caught by this handler
 
-         Param : Opt_E_Variable_Id;
-         --  The value of Choice_Parameter, if any
-
-         Stmts : List_Id;
-         --  The statements in the handler
+         Handler : Opt_N_Exception_Handler_Id;
+         --  The handler.
       end record;
 
       package Clauses is new Table.Table
@@ -1525,8 +1538,7 @@ package body GNATLLVM.Blocks is
                Clauses.Append ((BB    => BB,
                                 Exc   => Convert_To_Access (Exc,
                                                             A_Char_GL_Type),
-                                Param => Choice_Parameter (Handler),
-                                Stmts => Statements (Handler)));
+                                Handler => Handler));
 
                if Present (LP_Inst) then
                   Add_Clause (LP_Inst, Exc);
@@ -1647,6 +1659,7 @@ package body GNATLLVM.Blocks is
          for J in 1 .. Clauses.Last loop
             if No (Get_Last_Instruction (Clauses.Table (J).BB)) then
                Position_Builder_At_End (Clauses.Table (J).BB);
+               Set_Debug_Pos_At_Node (Clauses.Table (J).Handler);
                Push_Block;
 
                declare
@@ -1661,10 +1674,10 @@ package body GNATLLVM.Blocks is
                   BI_Inner.At_End_Pass_Excptr := True;
                end;
 
-               if Present (Clauses.Table (J).Param) then
+               if Present (Choice_Parameter (Clauses.Table (J).Handler)) then
                   declare
                      Param   : constant E_Variable_Id :=
-                       Clauses.Table (J).Param;
+                       Choice_Parameter (Clauses.Table (J).Handler);
                      GT      : constant GL_Type       := Full_GL_Type (Param);
                      V       : constant GL_Value      :=
                        Allocate_For_Type (GT, N => Param, E => Param);
@@ -1677,7 +1690,7 @@ package body GNATLLVM.Blocks is
                   end;
                end if;
 
-               Emit (Clauses.Table (J). Stmts);
+               Emit (Statements (Clauses.Table (J).Handler));
                Pop_Block;
                Maybe_Build_Br (Next_BB);
             end if;
@@ -2085,7 +2098,7 @@ package body GNATLLVM.Blocks is
       Entry_BB  : constant Basic_Block_T   :=
           Get_Entry_Basic_Block (+Current_Func);
       L_Idx     : constant Label_Info_Id   :=
-          (if Present (E) then Get_Label_Info (E) else Empty_Label_Info_Id);
+          (if Present (E) then Get_Label_Info (E) else No_Label_Info_Id);
       BB        : constant Basic_Block_T   :=
           (if    Present (L_Idx) then Label_Info.Table (L_Idx).Orig_BB
            elsif No (Last_Inst) and then This_BB /= Entry_BB
@@ -2262,10 +2275,10 @@ package body GNATLLVM.Blocks is
 
    procedure Reset_Block_Tables is
    begin
-      Label_Info.Set_Last    (Label_Info_Low_Bound);
-      Block_Stack.Set_Last   (0);
-      Dispatch_Info.Set_Last (0);
-      Open_Branches.Set_Last (0);
+      Label_Info.Set_Last (Label_Info_Low_Bound);
+      Block_Stack.Clear;
+      Dispatch_Info.Clear;
+      Open_Branches.Clear;
    end Reset_Block_Tables;
 
    ----------------

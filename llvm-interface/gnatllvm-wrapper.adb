@@ -20,6 +20,30 @@ with Uintp.LLVM;           use Uintp.LLVM;
 
 package body GNATLLVM.Wrapper is
 
+   -----------------------------
+   -- Classify_Asm_Constraint --
+   -----------------------------
+
+   function Classify_Asm_Constraint
+     (Target_Info       : Target_Info_T;
+      Constraint        : String;
+      Output_Constraint : String;
+      Is_Output         : Boolean) return Asm_Constraint_Kind
+   is
+      function Classify_Asm_Constraint_C
+        (Target_Info       : Target_Info_T;
+         Constraint        : String;
+         Output_Constraint : String;
+         Is_Output         : LLVM_Bool) return Asm_Constraint_Kind
+        with Import, Convention => C,
+             External_Name => "Classify_Asm_Constraint";
+
+   begin
+      return Classify_Asm_Constraint_C
+        (Target_Info, Constraint & ASCII.NUL,
+         Output_Constraint & ASCII.NUL, Boolean'Pos (Is_Output));
+   end Classify_Asm_Constraint;
+
    ----------------------------------
    -- Create_TBAA_Scalar_Type_Node --
    ----------------------------------
@@ -551,6 +575,28 @@ package body GNATLLVM.Wrapper is
       return Call_Param_Has_Nest (V, Idx) /= 0;
    end Call_Param_Has_Nest;
 
+   ---------------------------
+   -- Const_Int_Fits_In_LLI --
+   ---------------------------
+
+   function Const_Int_Fits_In_LLI (V : Value_T) return Boolean is
+      function Const_Int_Fits_In_LLI_C (V : Value_T) return LLVM_Bool
+        with Import, Convention => C, External_Name => "Const_Int_Fits_In_LLI";
+   begin
+      return Const_Int_Fits_In_LLI_C (V) /= 0;
+   end Const_Int_Fits_In_LLI;
+
+   ---------------------------
+   -- Const_Int_Fits_In_ULL --
+   ---------------------------
+
+   function Const_Int_Fits_In_ULL (V : Value_T) return Boolean is
+      function Const_Int_Fits_In_ULL_C (V : Value_T) return LLVM_Bool
+        with Import, Convention => C, External_Name => "Const_Int_Fits_In_ULL";
+   begin
+      return Const_Int_Fits_In_ULL_C (V) /= 0;
+   end Const_Int_Fits_In_ULL;
+
    -------------
    -- Has_NSW --
    -------------
@@ -599,47 +645,49 @@ package body GNATLLVM.Wrapper is
    ---------------------------
 
    function LLVM_Optimize_Module
-     (Module                   : Module_T;
-      Target_Machine           : Target_Machine_T;
-      Code_Opt_Level           : Nat;
-      Size_Opt_Level           : Nat;
-      Need_Loop_Info           : Boolean;
-      Unroll_Loops             : Boolean;
-      Loop_Vectorization       : Boolean;
-      SLP_Vectorization        : Boolean;
-      Merge_Functions          : Boolean;
-      Prepare_For_Thin_LTO     : Boolean;
-      Prepare_For_LTO          : Boolean;
-      Reroll_Loops             : Boolean;
-      Enable_Fuzzer            : Boolean;
-      Enable_Address_Sanitizer : Boolean;
-      San_Cov_Allow_List       : String_Access;
-      San_Cov_Ignore_List      : String_Access;
-      Pass_Plugin_Names        : System.Address;
-      Error_Message            : System.Address) return Boolean
+     (Module                      : Module_T;
+      Target_Machine              : Target_Machine_T;
+      Code_Opt_Level              : Nat;
+      Size_Opt_Level              : Nat;
+      Need_Loop_Info              : Boolean;
+      Unroll_Loops                : Boolean;
+      Loop_Vectorization          : Boolean;
+      SLP_Vectorization           : Boolean;
+      Merge_Functions             : Boolean;
+      Prepare_For_Thin_LTO        : Boolean;
+      Prepare_For_LTO             : Boolean;
+      Reroll_Loops                : Boolean;
+      Enable_Fuzzer               : Boolean;
+      Enable_Address_Sanitizer    : Boolean;
+      Enable_HW_Address_Sanitizer : Boolean;
+      San_Cov_Allow_List          : String_Access;
+      San_Cov_Ignore_List         : String_Access;
+      Pass_Plugin_Names           : System.Address;
+      Error_Message               : System.Address) return Boolean
    is
       function Maybe_To_C (S : String_Access) return chars_ptr
       is (if S = null then Null_Ptr else New_String (S.all));
 
       function LLVM_Optimize_Module_C
-        (Module                   : Module_T;
-         Target_Machine           : Target_Machine_T;
-         Code_Opt_Level           : Nat;
-         Size_Opt_Level           : Nat;
-         Need_Loop_Info           : LLVM_Bool;
-         Unroll_Loops             : LLVM_Bool;
-         Loop_Vectorization       : LLVM_Bool;
-         SLP_Vectorization        : LLVM_Bool;
-         Merge_Functions          : LLVM_Bool;
-         Prepare_For_Thin_LTO     : LLVM_Bool;
-         PrepareFor_LTO           : LLVM_Bool;
-         Reroll_Loops             : LLVM_Bool;
-         Enable_Fuzzer            : LLVM_Bool;
-         Enable_Address_Sanitizer : LLVM_Bool;
-         San_Cov_Allow_List       : chars_ptr;
-         San_Cov_Ignore_List      : chars_ptr;
-         Pass_Plugin_Names        : System.Address;
-         Error_Message            : System.Address) return LLVM_Bool
+        (Module                      : Module_T;
+         Target_Machine              : Target_Machine_T;
+         Code_Opt_Level              : Nat;
+         Size_Opt_Level              : Nat;
+         Need_Loop_Info              : LLVM_Bool;
+         Unroll_Loops                : LLVM_Bool;
+         Loop_Vectorization          : LLVM_Bool;
+         SLP_Vectorization           : LLVM_Bool;
+         Merge_Functions             : LLVM_Bool;
+         Prepare_For_Thin_LTO        : LLVM_Bool;
+         PrepareFor_LTO              : LLVM_Bool;
+         Reroll_Loops                : LLVM_Bool;
+         Enable_Fuzzer               : LLVM_Bool;
+         Enable_Address_Sanitizer    : LLVM_Bool;
+         Enable_HW_Address_Sanitizer : LLVM_Bool;
+         San_Cov_Allow_List          : chars_ptr;
+         San_Cov_Ignore_List         : chars_ptr;
+         Pass_Plugin_Names           : System.Address;
+         Error_Message               : System.Address) return LLVM_Bool
         with Import, Convention => C, External_Name => "LLVM_Optimize_Module";
       Need_Loop_Info_B : constant LLVM_Bool := Boolean'Pos (Need_Loop_Info);
       Unroll_B         : constant LLVM_Bool := Boolean'Pos (Unroll_Loops);
@@ -654,6 +702,8 @@ package body GNATLLVM.Wrapper is
       Fuzzer_B         : constant LLVM_Bool := Boolean'Pos (Enable_Fuzzer);
       ASan_B           : constant LLVM_Bool :=
         Boolean'Pos (Enable_Address_Sanitizer);
+      Hw_Asan_B        : constant LLVM_Bool :=
+        Boolean'Pos (Enable_HW_Address_Sanitizer);
       Allow_List_Ptr   : chars_ptr          :=
         Maybe_To_C (San_Cov_Allow_List);
       Ignore_List_Ptr  : chars_ptr          :=
@@ -665,7 +715,7 @@ package body GNATLLVM.Wrapper is
         LLVM_Optimize_Module_C
           (Module, Target_Machine, Code_Opt_Level, Size_Opt_Level,
            Need_Loop_Info_B, Unroll_B, Loop_Vect_B, SLP_Vect_B,
-           Merge_B, Thin_LTO_B, LTO_B, Reroll_B, Fuzzer_B, ASan_B,
+           Merge_B, Thin_LTO_B, LTO_B, Reroll_B, Fuzzer_B, ASan_B, Hw_Asan_B,
            Allow_List_Ptr, Ignore_List_Ptr, Pass_Plugin_Names, Error_Message);
       Free (Allow_List_Ptr);
       Free (Ignore_List_Ptr);
@@ -717,37 +767,51 @@ package body GNATLLVM.Wrapper is
       return Does_Not_Return_C (Fn) /= 0;
    end Does_Not_Return;
 
+   ---------------------
+   -- Get_Target_Info --
+   ---------------------
+
+   function Get_Target_Info
+     (Triple : String; CPU : String; ABI : String; Features : String)
+      return Target_Info_T
+   is
+      function Get_Target_Info_C
+        (Triple : String; CPU : String; ABI : String; Features : String)
+         return Target_Info_T
+      with Import, Convention => C, External_Name => "Get_Target_Info";
+   begin
+      return
+        Get_Target_Info_C
+          (Triple & ASCII.NUL,
+           CPU & ASCII.NUL,
+           ABI & ASCII.NUL,
+           Features & ASCII.NUL);
+   end Get_Target_Info;
+
    ------------------------
    -- Get_Target_C_Types --
    ------------------------
 
    procedure Get_Target_C_Types
-     (Triple   : String;
-      CPU      : String;
-      ABI      : String;
-      Features : String;
-      Info     : out Target_C_Type_Info;
-      Emit_C   : Boolean;
-      Success  : out Boolean)
+     (Target_Info : Target_Info_T;
+      Info        : out Target_C_Type_Info;
+      Emit_C      : Boolean;
+      Success     : out Boolean)
    is
       use Interfaces.C;
 
       procedure Get_Target_C_Types_C
-        (Triple   : char_array;
-         CPU      : char_array;
-         ABI      : char_array;
-         Features : char_array;
-         Info     : out Target_C_Type_Info;
-         Emit_C   : LLVM_Bool;
-         Success  : out unsigned_char)
-        with Import, Convention => C, External_Name => "Get_Target_C_Types";
+        (Target_Info : Target_Info_T;
+         Info        : out Target_C_Type_Info;
+         Emit_C      : LLVM_Bool;
+         Success     : out unsigned_char)
+      with Import, Convention => C, External_Name => "Get_Target_C_Types";
 
-      Success_C    : unsigned_char;
+      Success_C : unsigned_char;
 
    begin
       Get_Target_C_Types_C
-        (To_C (Triple), To_C (CPU), To_C (ABI), To_C (Features), Info,
-         Boolean'Pos (Emit_C), Success_C);
+        (Target_Info, Info, Boolean'Pos (Emit_C), Success_C);
       Success := Success_C /= 0;
    end Get_Target_C_Types;
 
@@ -856,6 +920,40 @@ package body GNATLLVM.Wrapper is
       return Is_Dead_Basic_Block (BB) /= 0;
    end Is_Dead_Basic_Block;
 
+   ------------------------------
+   -- Enable_Branch_Protection --
+   ------------------------------
+
+   function Enable_Branch_Protection
+     (Module : Module_T; Target_Info : Target_Info_T) return Boolean
+   is
+      function Enable_Branch_Protection_C
+        (Module : Module_T; Target_Info : Target_Info_T) return LLVM_Bool
+      with
+        Import,
+        Convention    => C,
+        External_Name => "Enable_Branch_Protection";
+   begin
+      return Enable_Branch_Protection_C (Module, Target_Info) /= 0;
+   end Enable_Branch_Protection;
+
+   ------------------------------
+   -- Enable_Return_Protection --
+   ------------------------------
+
+   function Enable_Return_Protection
+     (Module : Module_T; Target_Info : Target_Info_T) return Boolean
+   is
+      function Enable_Return_Protection_C
+        (Module : Module_T; Target_Info : Target_Info_T) return LLVM_Bool
+      with
+        Import,
+        Convention    => C,
+        External_Name => "Enable_Return_Protection";
+   begin
+      return Enable_Return_Protection_C (Module, Target_Info) /= 0;
+   end Enable_Return_Protection;
+
    --------------------------
    -- Has_Default_PIE --
    --------------------------
@@ -877,6 +975,30 @@ package body GNATLLVM.Wrapper is
    begin
       return Has_SEH_C (Triple & ASCII.NUL) /= 0;
    end Has_SEH;
+
+   ----------------------------
+   -- Has_Call_Graph_Section --
+   ----------------------------
+
+   function Has_Call_Graph_Section (Triple : String) return Boolean is
+      function Has_Call_Graph_Section_C (Triple : String) return LLVM_Bool
+        with Import, Convention => C,
+             External_Name => "Has_Call_Graph_Section";
+   begin
+      return Has_Call_Graph_Section_C (Triple & ASCII.NUL) /= 0;
+   end Has_Call_Graph_Section;
+
+   ------------------------------
+   -- Has_HW_Address_Sanitizer --
+   ------------------------------
+
+   function Has_HW_Address_Sanitizer (Triple : String) return Boolean is
+      function Has_HW_Address_Sanitizer_C (Triple : String) return LLVM_Bool
+        with Import, Convention => C,
+             External_Name => "Has_HW_Address_Sanitizer";
+   begin
+      return Has_HW_Address_Sanitizer_C (Triple & ASCII.NUL) /= 0;
+   end Has_HW_Address_Sanitizer;
 
    --------------------------
    -- Needs_Frame_Pointers --
@@ -900,6 +1022,28 @@ package body GNATLLVM.Wrapper is
       return Is_x86 (Triple & ASCII.NUL) /= 0;
    end Is_x86;
 
+   -------------------
+   -- Is_x86_Family --
+   -------------------
+
+   function Is_x86_Family (Triple : String) return Boolean is
+      function Is_x86_Family (Triple : String) return LLVM_Bool
+        with Import, Convention => C, External_Name => "Is_x86_Family";
+   begin
+      return Is_x86_Family (Triple & ASCII.NUL) /= 0;
+   end Is_x86_Family;
+
+   ----------------
+   -- Is_Windows --
+   ----------------
+
+   function Is_Windows (Triple : String) return Boolean is
+      function Is_Windows_C (Triple : String) return LLVM_Bool
+        with Import, Convention => C, External_Name => "Is_Windows";
+   begin
+      return Is_Windows_C (Triple & ASCII.NUL) /= 0;
+   end Is_Windows;
+
    -----------------------------------
    -- Get_Personality_Function_Name --
    -----------------------------------
@@ -917,18 +1061,26 @@ package body GNATLLVM.Wrapper is
    -- Get_Features --
    ------------------
 
-   function Get_Features (Triple, Arch, CPU : String) return String is
+   function Get_Features
+     (Triple, Arch, CPU, ABI  : String;
+      Experimental_Extensions : Boolean) return String
+   is
       use Interfaces.C;
 
       function Get_Features_C
-        (Triple, Arch, CPU : char_array) return chars_ptr with
+        (Triple, Arch, CPU, ABI          : char_array;
+         Enable_Experimental_Extensions  : LLVM_Bool) return chars_ptr with
         Import, Convention => C, External_Name => "Get_Features";
 
-      Triple_C : constant char_array := To_C (Triple);
-      Arch_C   : constant char_array := To_C (Arch);
-      CPU_C    : constant char_array := To_C (CPU);
+      Triple_C  : constant char_array := To_C (Triple);
+      Arch_C    : constant char_array := To_C (Arch);
+      CPU_C     : constant char_array := To_C (CPU);
+      ABI_C     : constant char_array := To_C (ABI);
+      Exp_Ext_C : constant LLVM_Bool  :=
+        Boolean'Pos (Experimental_Extensions);
 
-      Result_C : chars_ptr := Get_Features_C (Triple_C, Arch_C, CPU_C);
+      Result_C : chars_ptr :=
+        Get_Features_C (Triple_C, Arch_C, CPU_C, ABI_C, Exp_Ext_C);
       Result : constant String :=
         (if Result_C = Null_Ptr then "" else Value (Result_C));
 
@@ -955,17 +1107,56 @@ package body GNATLLVM.Wrapper is
       return Value (Result_C);
    end Get_Target_Default_CPU;
 
-   --------------------------
-   -- Set_Absolute_Address --
-   --------------------------
+   -----------------------------
+   -- Get_Normalized_CPU_Name --
+   -----------------------------
 
-   procedure Set_Absolute_Address (V : Value_T; Addr : Value_T) is
-      procedure Set_Absolute_Address_C
-        (Ctx : Context_T; V : Value_T; Addr : Value_T) with
-        Import, Convention => C, External_Name => "Set_Absolute_Address";
+   function Get_Normalized_CPU_Name (Triple, CPU : String)
+     return String_Access
+   is
+      use Interfaces.C;
+
+      function Get_Normalized_CPU_Name_C
+        (Triple, CPU : char_array) return chars_ptr with
+        Import, Convention => C, External_Name => "Get_Normalized_CPU_Name";
+
+      Triple_C : constant char_array    := To_C (Triple);
+      CPU_C    : constant char_array    := To_C (CPU);
+      Result_C : chars_ptr              :=
+        Get_Normalized_CPU_Name_C (Triple_C, CPU_C);
+      Result   : constant String_Access :=
+        (if Result_C = Null_Ptr then null else new String'(Value (Result_C)));
+
    begin
-      Set_Absolute_Address_C (Get_Global_Context, V, Addr);
-   end Set_Absolute_Address;
+      Free (Result_C);
+      return Result;
+   end Get_Normalized_CPU_Name;
+
+   ----------------------------
+   -- Get_Target_Default_ABI --
+   ----------------------------
+
+   function Get_Target_Default_ABI (Triple, Arch, CPU : String) return String
+   is
+      use Interfaces.C;
+
+      function Get_Target_Default_ABI_C
+        (Triple, Arch, CPU : char_array) return chars_ptr
+      with Import, Convention => C, External_Name => "Get_Target_Default_ABI";
+
+      Triple_C : constant char_array := To_C (Triple);
+      Arch_C   : constant char_array := To_C (Arch);
+      CPU_C    : constant char_array := To_C (CPU);
+
+      Result_C : chars_ptr :=
+        Get_Target_Default_ABI_C (Triple_C, Arch_C, CPU_C);
+      Result   : constant String :=
+        (if Result_C = Null_Ptr then "" else Value (Result_C));
+
+   begin
+      Free (Result_C);
+      return Result;
+   end Get_Target_Default_ABI;
 
    -------------------------------
    -- Need_Enable_Execute_Stack --
@@ -1010,6 +1201,92 @@ package body GNATLLVM.Wrapper is
                                  File, Line_No, Column_No, Debug_Loc,
                                  Block);
    end Create_And_Insert_Label;
+
+   ------------------------------
+   -- Open_Callgraph_Info_File --
+   ------------------------------
+
+   function Open_Callgraph_Info_File return Boolean is
+      function Open_Callgraph_Info_File_C return LLVM_Bool
+        with Import, Convention => C,
+             External_Name => "gnatllvm_open_callgraph_info_file";
+
+   begin
+      return Open_Callgraph_Info_File_C /= 0;
+   end Open_Callgraph_Info_File;
+
+   ------------------------------
+   -- Take_Callgraph_Info_Text --
+   ------------------------------
+
+   function Take_Callgraph_Info_Text (Success : out Boolean) return String is
+      function Take_Callgraph_Info_Text_C return chars_ptr
+        with Import, Convention => C,
+             External_Name => "gnatllvm_take_callgraph_info_text";
+
+      Result_C : chars_ptr       := Take_Callgraph_Info_Text_C;
+      Result   : constant String :=
+        (if Result_C = Null_Ptr then "" else Value (Result_C));
+
+   begin
+      Success := Result_C /= Null_Ptr;
+      Free (Result_C);
+      return Result;
+   end Take_Callgraph_Info_Text;
+
+   --------------------------------
+   -- Set_Indirect_Call_Location --
+   --------------------------------
+
+   procedure Set_Indirect_Call_Location
+     (Call : Value_T;
+      File : String;
+      Line : Logical_Line_Number;
+      Col  : Column_Number)
+   is
+      procedure Set_Indirect_Call_Location_C
+        (Call : Value_T;
+         File : String;
+         Line : Logical_Line_Number;
+         Col  : Column_Number)
+        with Import, Convention => C,
+             External_Name => "Set_Indirect_Call_Location";
+   begin
+      Set_Indirect_Call_Location_C (Call, File & ASCII.NUL, Line, Col);
+   end Set_Indirect_Call_Location;
+
+   -----------------------------
+   -- Get_Indirect_Call_Edges --
+   -----------------------------
+
+   function Get_Indirect_Call_Edges (Module : Module_T) return String is
+      function Get_Indirect_Call_Edges_C (Module : Module_T) return chars_ptr
+        with Import, Convention => C,
+             External_Name => "Get_Indirect_Call_Edges";
+
+      Result_C : chars_ptr        := Get_Indirect_Call_Edges_C (Module);
+      Result   : constant String  :=
+        (if Result_C = Null_Ptr then "" else Value (Result_C));
+
+   begin
+      Free (Result_C);
+      return Result;
+   end Get_Indirect_Call_Edges;
+
+   -------------------------
+   -- Append_Section_Data --
+   -------------------------
+
+   procedure Append_Section_Data
+     (Module : Module_T; Section : String; Text : String)
+   is
+      procedure Append_Section_Data_C
+        (Module : Module_T; Section : String; Text : String)
+        with Import, Convention => C, External_Name => "Append_Section_Data";
+   begin
+      Append_Section_Data_C
+        (Module, Section & ASCII.NUL, Text & ASCII.NUL);
+   end Append_Section_Data;
 
    --------------------------
    -- Create_Subrange_Type --
@@ -1098,6 +1375,10 @@ package body GNATLLVM.Wrapper is
    function Create_Binary_Fixed_Point_Type
      (Builder        : DI_Builder_T;
       Name           : String;
+      Full_Name      : String;
+      File           : Metadata_T;
+      Line_Number    : Physical_Line_Number;
+      Scope          : Metadata_T;
       Size           : ULL;
       Align_In_Bits  : Nat;
       Is_Unsigned    : Boolean;
@@ -1106,22 +1387,32 @@ package body GNATLLVM.Wrapper is
       function Create_Binary_Fixed_Point_Type_C
         (Builder        : DI_Builder_T;
          Name           : String;
+         Full_Name      : String;
+         File           : Metadata_T;
+         Line_Number    : unsigned;
+         Scope          : Metadata_T;
          Size           : uint64_t;
          Align_In_Bits  : uint32_t;
          Is_Unsigned    : LLVM_Bool;
          Factor         : Int) return Metadata_T
-      with Import => True,
-         Convention => C,
-         External_Name => "Create_Binary_Fixed_Point_Type";
+        with Import => True,
+             Convention => C,
+             External_Name => "Create_Binary_Fixed_Point_Type";
    begin
       return Create_Binary_Fixed_Point_Type_C
-         (Builder, Name & ASCII.NUL, uint64_t (Size),
-          uint32_t (Align_In_Bits), Boolean'Pos (Is_Unsigned), Factor);
+        (Builder, Name & ASCII.NUL, Full_Name & ASCII.NUL,
+         File, unsigned (Line_Number), Scope,
+         uint64_t (Size),
+         uint32_t (Align_In_Bits), Boolean'Pos (Is_Unsigned), Factor);
    end Create_Binary_Fixed_Point_Type;
 
    function Create_Decimal_Fixed_Point_Type
      (Builder        : DI_Builder_T;
       Name           : String;
+      Full_Name      : String;
+      File           : Metadata_T;
+      Line_Number    : Physical_Line_Number;
+      Scope          : Metadata_T;
       Size           : ULL;
       Align_In_Bits  : Nat;
       Is_Unsigned    : Boolean;
@@ -1130,22 +1421,32 @@ package body GNATLLVM.Wrapper is
       function Create_Decimal_Fixed_Point_Type_C
         (Builder        : DI_Builder_T;
          Name           : String;
+         Full_Name      : String;
+         File           : Metadata_T;
+         Line_Number    : unsigned;
+         Scope          : Metadata_T;
          Size           : uint64_t;
          Align_In_Bits  : uint32_t;
          Is_Unsigned    : LLVM_Bool;
          Factor         : Int) return Metadata_T
-      with Import => True,
-         Convention => C,
-         External_Name => "Create_Decimal_Fixed_Point_Type";
+        with Import => True,
+             Convention => C,
+             External_Name => "Create_Decimal_Fixed_Point_Type";
    begin
       return Create_Decimal_Fixed_Point_Type_C
-         (Builder, Name & ASCII.NUL, uint64_t (Size),
-          uint32_t (Align_In_Bits), Boolean'Pos (Is_Unsigned), Factor);
+        (Builder, Name & ASCII.NUL, Full_Name & ASCII.NUL,
+         File, unsigned (Line_Number), Scope,
+         uint64_t (Size),
+         uint32_t (Align_In_Bits), Boolean'Pos (Is_Unsigned), Factor);
    end Create_Decimal_Fixed_Point_Type;
 
    function Create_Rational_Fixed_Point_Type
      (Builder        : DI_Builder_T;
       Name           : String;
+      Full_Name      : String;
+      File           : Metadata_T;
+      Line_Number    : Physical_Line_Number;
+      Scope          : Metadata_T;
       Size           : ULL;
       Align_In_Bits  : Nat;
       Is_Unsigned    : Boolean;
@@ -1155,55 +1456,81 @@ package body GNATLLVM.Wrapper is
       function Create_Rational_Fixed_Point_Type_C
         (Builder        : DI_Builder_T;
          Name           : String;
+         Full_Name      : String;
+         File           : Metadata_T;
+         Line_Number    : unsigned;
+         Scope          : Metadata_T;
          Size           : uint64_t;
          Align_In_Bits  : uint32_t;
          Is_Unsigned    : LLVM_Bool;
          Numerator      : Metadata_T;
          Denominator    : Metadata_T) return Metadata_T
-      with Import => True,
-         Convention => C,
-         External_Name => "Create_Rational_Fixed_Point_Type";
+        with Import => True,
+             Convention => C,
+             External_Name => "Create_Rational_Fixed_Point_Type";
    begin
       return Create_Rational_Fixed_Point_Type_C
-         (Builder, Name & ASCII.NUL, uint64_t (Size),
-          uint32_t (Align_In_Bits), Boolean'Pos (Is_Unsigned),
-          Numerator, Denominator);
+        (Builder, Name & ASCII.NUL, Full_Name & ASCII.NUL,
+         File, unsigned (Line_Number), Scope,
+         uint64_t (Size),
+         uint32_t (Align_In_Bits), Boolean'Pos (Is_Unsigned),
+         Numerator, Denominator);
    end Create_Rational_Fixed_Point_Type;
+
+   -----------------------
+   -- Create_Basic_Type --
+   -----------------------
+
+   function Create_Basic_Type
+     (Builder      : DI_Builder_T;
+      Name         : String;
+      Full_Name    : String;
+      File         : Metadata_T;
+      Line_Number  : Physical_Line_Number;
+      Scope        : Metadata_T;
+      Size_In_Bits : ULL;
+      Encoding     : DWARF_Type_Encoding_T;
+      Flags        : DI_Flags_T) return Metadata_T
+   is
+      function Create_Basic_Type_C
+        (Builder      : DI_Builder_T;
+         Name         : String;
+         Full_Name    : String;
+         File         : Metadata_T;
+         Line_Number  : unsigned;
+         Scope        : Metadata_T;
+         Size_In_Bits : uint64_t;
+         Encoding     : unsigned;
+         Flags        : DI_Flags_T) return Metadata_T
+        with Import => True,
+             Convention => C,
+             External_Name => "Create_Basic_Type";
+   begin
+      return Create_Basic_Type_C (Builder, Name & ASCII.NUL,
+                                  Full_Name & ASCII.NUL,
+                                  File, unsigned (Line_Number), Scope,
+                                  uint64_t (Size_In_Bits), unsigned (Encoding),
+                                  Flags);
+   end Create_Basic_Type;
 
    function Constant_As_Metadata (U : Uint) return Metadata_T
    is
       function Constant_As_Metadata
-         (Ctx       : Context_T;
-          Builder    : MD_Builder_T;
-          Num_Words : unsigned;
-          Words     : access uint64_t) return Metadata_T
-      with Import => True,
-         Convention => C,
-         External_Name => "Constant_As_Metadata";
+        (Ctx         : Context_T;
+         Builder     : MD_Builder_T;
+         Is_Negative : LLVM_Bool;
+         Num_Words   : unsigned;
+         Words       : access uint64_t) return Metadata_T
+        with Import => True,
+             Convention => C,
+             External_Name => "Constant_As_Metadata";
 
-      Words : Word_Array := UI_To_Words (U);
+      Words : Word_Array := UI_To_Words (abs U);
    begin
       return Constant_As_Metadata (Get_Global_Context, MD_Builder,
+                                   Boolean'Pos (U < 0),
                                    Words'Length, Words (Words'First)'Access);
    end Constant_As_Metadata;
-
-   procedure Create_Import_Declarations (Builder : DI_Builder_T;
-                                          Name : String;
-                                          Comp_Unit : Metadata_T;
-                                          File : Metadata_T;
-                                          Line_Number : Logical_Line_Number)
-   is
-      procedure Create_Import_Declarations (Builder : DI_Builder_T;
-                                             Name : String;
-                                             Comp_Unit : Metadata_T;
-                                             File : Metadata_T;
-                                             Line_Number : unsigned)
-        with Import => True, Convention => C,
-             External_Name => "Create_Import_Declarations";
-   begin
-      Create_Import_Declarations (Builder, Name & ASCII.NUL, Comp_Unit,
-                                   File, unsigned (Line_Number));
-   end Create_Import_Declarations;
 
    function Types_Can_Have_Function_Scope return Boolean
    is
@@ -1274,6 +1601,19 @@ package body GNATLLVM.Wrapper is
    begin
       return DI_Nameless_Basic_Types_C /= 0;
    end DI_Nameless_Basic_Types;
+
+   -------------------------------
+   -- Can_Create_Expression_With_Variable --
+   -------------------------------
+
+   function Can_Create_Expression_With_Variable return Boolean
+   is
+      function Can_Create_Expression_With_Variable_C return LLVM_Bool
+        with Import => True, Convention => C,
+             External_Name => "Can_Create_Expression_With_Variable";
+   begin
+      return Can_Create_Expression_With_Variable_C /= 0;
+   end Can_Create_Expression_With_Variable;
 
    function Create_Global_Variable_Declaration
      (Builder : DI_Builder_T;
@@ -1482,5 +1822,29 @@ package body GNATLLVM.Wrapper is
                                       unsigned (Run_Time_Lang), V_Table_Holder,
                                       Unique_Id & ASCII.NUL);
    end DI_Create_Struct_Type;
+
+   --------------------------
+   -- DI_Create_Enumerator --
+   --------------------------
+
+   function DI_Create_Enumerator (Name : String; Value : Uint)
+     return Metadata_T
+   is
+      function Create_Enumerator (Builder     : DI_Builder_T;
+                                  Name        : String;
+                                  Is_Negative : LLVM_Bool;
+                                  Num_Words   : unsigned;
+                                  Words       : access uint64_t)
+        return Metadata_T
+        with Import => True,
+             Convention => C,
+             External_Name => "Create_Enumerator";
+
+      Words : Word_Array := UI_To_Words (abs Value);
+   begin
+      return Create_Enumerator (DI_Builder, Name & ASCII.NUL,
+                                Boolean'Pos (Value < 0),
+                                Words'Length, Words (Words'First)'Access);
+   end DI_Create_Enumerator;
 
 end GNATLLVM.Wrapper;

@@ -32,6 +32,8 @@ with Snames;      use Snames;
 with Table;       use Table;
 with Targparm;    use Targparm;
 
+with GNAT.HTable; use GNAT.HTable;
+
 with GNATLLVM.Aliasing;          use GNATLLVM.Aliasing;
 with GNATLLVM.Arrays;            use GNATLLVM.Arrays;
 with GNATLLVM.Blocks;            use GNATLLVM.Blocks;
@@ -46,13 +48,12 @@ with GNATLLVM.GLType;            use GNATLLVM.GLType;
 with GNATLLVM.Helper;            use GNATLLVM.Helper;
 with GNATLLVM.Records;           use GNATLLVM.Records;
 with GNATLLVM.Records.Field_Ref; use GNATLLVM.Records.Field_Ref;
+with GNATLLVM.RISCV_ABI;         use GNATLLVM.RISCV_ABI;
 with GNATLLVM.Types;             use GNATLLVM.Types;
 with GNATLLVM.Types.Create;      use GNATLLVM.Types.Create;
 with GNATLLVM.Utils;             use GNATLLVM.Utils;
 with GNATLLVM.Variables;         use GNATLLVM.Variables;
 with GNATLLVM.Wrapper;           use GNATLLVM.Wrapper;
-
-with CCG; use CCG;
 
 package body GNATLLVM.Subprograms is
 
@@ -150,6 +151,16 @@ package body GNATLLVM.Subprograms is
    --  location of the reference, make a trampoline that combines the
    --  static link and function.
 
+   procedure Add_Common_Function_Attributes (Func : GL_Value)
+     with Pre => Present (Func);
+   --  Add to Func the function attributes that do not depend on a GNAT
+   --  entity: the target CPU and features, and the attributes controlled by
+   --  the switches selecting unwind tables, frame pointers, sibling-call
+   --  optimization, builtins, the sanitizers and implicit floating point.
+   --  Every function for which we emit a body must get these. Anything that
+   --  reads the entity, such as the inlining attributes, stays in
+   --  Create_Subprogram.
+
    --  Elaboration entries can be either nodes to be emitted as statements
    --  or expressions to be saved.
 
@@ -213,18 +224,52 @@ package body GNATLLVM.Subprograms is
    --  optimizer has to do is worthwhile and this will also make the code
    --  much easier to read.
 
-   function Hash_Entity_Id (E : Entity_Id) return Hash_Type is
-      (Hash_Type'Mod (E))
-      with Pre => not Is_Type (E);
-   --  Convert an Entity_Id to a hash
+   package Activation_Var_Map is new Simple_HTable
+     (Header_Num => Header_Num,
+      Key        => Object_Kind_Id,
+      Element    => GL_Value,
+      No_Element => No_GL_Value,
+      Hash       => Hash,
+      Equal      => "=");
 
-   package Activation_Record_Map_P is new Ada.Containers.Hashed_Maps
-     (Key_Type        => Object_Kind_Id,
-      Element_Type    => GL_Value,
-      Hash            => Hash_Entity_Id,
-      Equivalent_Keys => "=");
+   package RISCV_Parameters is new Simple_HTable
+     (Header_Num => Header_Num,
+      Key        => Formal_Kind_Id,
+      Element    => Record_Passing,
+      No_Element => No_Record_Passing,
+      Hash       => Hash,
+      Equal      => "=");
+   --  Classifications made while constructing the LLVM signature
 
-   Activation_Var_Map : Activation_Record_Map_P.Map;
+   package Variadic_Arg_Counts is new Simple_HTable
+     (Header_Num => Header_Num,
+      Key        => Subprogram_Type_Or_Kind_Id,
+      Element    => Nat,
+      No_Element => 0,
+      Hash       => Hash,
+      Equal      => "=");
+   --  Number of call operands per subprogram, including those after the
+   --  ellipsis (which are only visible at call sites).
+
+   type Extension_Array is array (Nat range <>) of Integer_Extension;
+   --  Integer extension for the return value and each argument of an LLVM
+   --  function. The indices correspond to LLVM's attribute indices, meaning
+   --  that index 0 describes the return value, and parameter indices are
+   --  1-based.
+
+   type Extension_Profile is access constant Extension_Array;
+
+   package Extension_Profiles is new Simple_HTable
+     (Header_Num => Header_Num,
+      Key        => Subprogram_Type_Or_Kind_Id,
+      Element    => Extension_Profile,
+      No_Element => null,
+      Hash       => Hash,
+      Equal      => "=");
+   --  Integer extension profiles per subprogram, computed when we create the
+   --  subprogram and reused whenever we emit a call because LLVM requires the
+   --  integer extension attributes to be identical on the
+   --  declaration/definition and on the call sites.
 
    function Get_Activation_Record_Ptr
      (V : GL_Value; E : E_Component_Id) return GL_Value
@@ -252,6 +297,11 @@ package body GNATLLVM.Subprograms is
 
    Subprogram_Access_Type : MD_Type                := No_MD_Type;
    --  A type used for a subprogram access
+
+   Dummy_Memory : Value_T                          := No_Value_T;
+   --  When debugging, a 'null' statement is emitted as a store to
+   --  some dummy memory.  This is the memory in question.  See
+   --  Emit_Null_Statement.
 
    ----------------------
    -- Number_In_Params --
@@ -607,15 +657,31 @@ package body GNATLLVM.Subprograms is
       elsif Is_By_Reference_Type (TE) then
          return Return_By_Parameter;
 
+      --  If we're returning a record on RISC-V, do whatever the ABI dictates
+
+      elsif RISCV_ABI.Applies (E) and then Is_Record_Type (GT)
+        and then not Is_Nonnative_Type (GT)
+      then
+         case RISCV_ABI.Record_Result (E).Kind is
+            when Ignored  => return None;
+            when Indirect => return Return_By_Parameter;
+            when others   => return Value_Return;
+         end case;
+
       --  If this is not an unconstrained array, but is either of dynamic
       --  size or a Convention Ada subprogram with a large return, we
-      --  return the value via an extra parameter.
+      --  return the value via an extra parameter. If it's extremely large,
+      --  return it via a parameter even if a foreign convention.
+      --
+      --  ??? This is a kludge, but the best way of having test results
+      --  similar that with GCC, but not doing too much that's odd.
 
       elsif not Is_Unconstrained_Array (GT)
         and then (Is_Nonnative_Type (GT)
-                    or else (not Has_Foreign_Convention (E)
-                               and then not Decls_Only
-                               and then Get_Type_Size (MD) > 5 * Ptr_Size))
+                  or else Get_Type_Size (MD) > ULL (Nat'Last / 2)
+                  or else (not Has_Foreign_Convention (E)
+                           and then not Decls_Only
+                           and then Get_Type_Size (MD) > 5 * Ptr_Size))
       then
          return Return_By_Parameter;
 
@@ -732,6 +798,36 @@ package body GNATLLVM.Subprograms is
       return MD;
    end Create_Subprogram_Type;
 
+   -----------------------------------------
+   -- Add_Subprogram_Extension_Attributes --
+   -----------------------------------------
+
+   procedure Add_Subprogram_Extension_Attributes
+     (V : Value_T; E : Subprogram_Type_Or_Kind_Id; Call_Site : Boolean)
+   is
+      Profile : constant Extension_Profile := Extension_Profiles.Get (E);
+
+   begin
+      if Profile = null then
+         return;
+      end if;
+
+      --  The extension profile accounts for all parameters, including any
+      --  variadic arguments. Those are only visible at call sites, where we
+      --  specify the actual parameters; in the LLVM function declaration, the
+      --  variadic arguments are expressed with an ellipsis and hence don't get
+      --  any attributes.
+
+      for J in 0 .. (if Call_Site then Profile'Last
+                     else Nat (Count_Params (V)))
+      loop
+         if Profile (J) /= No_Extension then
+            Add_Integer_Extension_Attribute
+              (V, Attribute_Index_T (J), Profile (J), Call_Site);
+         end if;
+      end loop;
+   end Add_Subprogram_Extension_Attributes;
+
    -------------------------------------
    -- Create_Subprogram_Type_Internal --
    -------------------------------------
@@ -739,43 +835,71 @@ package body GNATLLVM.Subprograms is
    function Create_Subprogram_Type_Internal
      (E : Subprogram_Type_Or_Kind_Id) return MD_Type
    is
-      Return_GT       : constant GL_Type     := Full_GL_Type    (E);
-      RK              : constant Return_Kind := Get_Return_Kind (E);
-      LRK             : constant L_Ret_Kind  := Get_L_Ret_Kind  (E);
-      Has_S_Link      : constant Boolean     := Has_Activation_Record (E);
-      Foreign         : constant Boolean     := Has_Foreign_Convention (E);
-      Adds_S_Link     : constant Boolean     :=
+      Return_GT       : constant GL_Type        := Full_GL_Type    (E);
+      RK              : constant Return_Kind    := Get_Return_Kind (E);
+      LRK             : constant L_Ret_Kind     := Get_L_Ret_Kind  (E);
+      Has_S_Link      : constant Boolean        := Has_Activation_Record (E);
+      Foreign         : constant Boolean        := Has_Foreign_Convention (E);
+      Adds_S_Link     : constant Boolean        :=
         (Is_Type (E) and then not Foreign)
         or else (not Has_S_Link
                    and then Uses_Explicit_Activation_Record_Parameter
                    and then not Foreign);
-      Ret_Typ         : MD_Type               :=
+      RISCV_C         : constant Boolean        := RISCV_ABI.Applies (E);
+      Variadic        : constant Boolean        := RISCV_ABI.Is_Variadic (E);
+      Fixed_Left      : Nat                     :=
+        (if Variadic then Convention_Id'Pos (Convention (E))
+           - Convention_Id'Pos (Convention_C_Variadic_0) else 0);
+      Regs            : Register_Budget         := Argument_Registers;
+      Ret_Passing     : constant Record_Passing :=
+        (if RK = Value_Return then RISCV_ABI.Record_Result (E)
+         else No_Record_Passing);
+      Ret_Typ         : MD_Type                 :=
         (if    RK in None | Return_By_Parameter then Void_Ty
          elsif RK = RK_By_Reference then Create_Access_Type_To (Return_GT)
+         elsif Ret_Passing.Kind /= Unchanged
+         then  Coerced_Return_Type (Ret_Passing)
          else  Type_Of (Return_GT));
-      In_Args_Count   : constant Nat         :=
-        Number_In_Params (E) + (if Adds_S_Link then 1 else 0) +
-          (if RK = Return_By_Parameter then 1 else 0);
-      Out_Args_Count  : constant Nat         :=
+      In_Args_Count   : constant Nat            :=
+        Number_In_Params (E) * (if RISCV_C then 2 else 1)
+          + (if Adds_S_Link then 1 else 0)
+          + (if RK = Return_By_Parameter then 1 else 0);
+      Out_Args_Count  : constant Nat            :=
         Number_Out_Params (E) +
           (if LRK = Struct_Out_Subprog then 1 else 0);
-      Param_Ent       : Opt_Formal_Kind_Id   := First_Formal_With_Extras (E);
-      J               : Nat                  := 1;
-      Result_Typ      : MD_Type              := Ret_Typ;
+      Param_Ent       : Opt_Formal_Kind_Id      :=
+        First_Formal_With_Extras (E);
+      J               : Nat                     := 1;
+      Last_In_Arg     : Nat;
+      Last_Fixed_Arg  : Nat                     := 0;
+      Result_Typ      : MD_Type                 := Ret_Typ;
       In_Arg_Types    : MD_Type_Array (1 .. In_Args_Count);
       In_Arg_Names    : Name_Id_Array (1 .. In_Args_Count);
       Out_Arg_Types   : MD_Type_Array (1 .. Out_Args_Count);
       Out_Arg_Names   : Name_Id_Array (1 .. Out_Args_Count);
+      Extensions      : Extension_Array
+        (0 .. (if RISCV_C then In_Args_Count else 0)) :=
+        (others => No_Extension);
 
    begin
-      --  If the return type has dynamic size, we need to add a parameter
-      --  to which we pass the address for the return to be placed in.
+      if RISCV_C and then Ekind (E) = E_Procedure
+        and then Is_Imported (E) and then Is_Valued_Procedure (E)
+      then
+         Error_Msg_N ("pragma Import_Valued_Procedure is not supported by the "
+                      & "'R'I'S'C-V 'A'B'I implementation", E);
+      end if;
+
+      --  If the return type has dynamic size, we need to add a parameter to
+      --  which we pass the address for the return to be placed in. The pointer
+      --  occupies one register slot.
 
       if RK = Return_By_Parameter then
          In_Arg_Types (1) := Create_Access_Type_To (Return_GT);
          In_Arg_Names (1) := Name_Find ("_return");
          Ret_Typ          := Void_Ty;
          J                := 2;
+         Last_Fixed_Arg   := 1;
+         Regs.GPRs        := Regs.GPRs - 1;
       end if;
 
       --  Back-annotate the return mechanism
@@ -793,6 +917,10 @@ package body GNATLLVM.Subprograms is
             MD        : constant MD_Type    := Type_Of (GT);
             PK        : constant Param_Kind := Get_Param_Kind (Param_Ent);
             PK_By_Ref : constant Boolean    := PK_Is_Reference (PK);
+            Is_Fixed  : constant Boolean    := not Variadic or Fixed_Left > 0;
+            Arg_GT    : constant GL_Type    :=
+              (if not Is_Fixed and then PK = In_Value
+               then Variadic_Promotion (GT) else GT);
             Size      : constant ULL        :=
               (if   Decls_Only or else Is_Nonnative_Type (GT) then 0
                else Get_Type_Size (MD));
@@ -815,23 +943,60 @@ package body GNATLLVM.Subprograms is
                               (if PK_By_Ref then By_Reference else By_Copy));
             end if;
 
-            --  If this is an input or reference, set the type for the
-            --  param. For foreign convention, we pass small record (less
-            --  than a word) as an integer to avoid issues with the x86-64
-            --  ABI.
+            --  If this is a by-value record and we're targeting RISC-V, defer
+            --  to our implementation of the RISC-V ABI for how to pass the
+            --  record.
 
-            if PK_Is_In_Or_Ref (PK) then
+            if RISCV_C and then PK in In_Value | In_Value_By_Int
+              and then Is_Record_Type (GT) and then not Is_Nonnative_Type (GT)
+            then
+               declare
+                  Passing : constant Record_Passing :=
+                    Classify_Record (GT, Regs, Is_Fixed);
+               begin
+                  RISCV_Parameters.Set (Param_Ent, Passing);
+
+                  for K in 1 .. Passing.Count loop
+                     In_Arg_Types (J) := Passing.Slots (K).MD;
+                     In_Arg_Names (J) :=
+                       (if K = 1 then Get_Ext_Name (Param_Ent)
+                        else Get_Ext_Name (Param_Ent, ".part2"));
+                     J := J + 1;
+                  end loop;
+               end;
+
+            --  Otherwise, if this is an input or reference, set the type for
+            --  the param. For foreign convention, we pass small record (less
+            --  than a word) as an integer to avoid issues with the x86-64 ABI.
+
+            elsif PK_Is_In_Or_Ref (PK) then
                In_Arg_Types (J) :=
                  (if    PK = Foreign_By_Ref then  Pointer_Type (Type_Of (GT))
                   elsif PK = Foreign_By_Component_Ref
                   then  Pointer_Type (Type_Of (Full_Component_GL_Type (GT)))
                   elsif PK = In_Value_By_Int then Int_Ty (Nat (Size))
                   elsif PK_By_Ref then Create_Access_Type_To (GT)
-                  else  Type_Of (GT));
+                  else  Type_Of (Arg_GT));
                In_Arg_Names (J) := Get_Ext_Name (Param_Ent);
+
+               if RISCV_C then
+                  if Is_Fixed then
+                     Consume_Registers (Regs, In_Arg_Types (J));
+                  end if;
+
+                  if PK = In_Value then
+                     Extensions (J) := Classify_Integer_Extension (Arg_GT);
+                  end if;
+               end if;
+
                J := J + 1;
             end if;
          end;
+
+         if Fixed_Left > 0 then
+            Fixed_Left := Fixed_Left - 1;
+            Last_Fixed_Arg := J - 1;
+         end if;
 
          Next_Formal_With_Extras (Param_Ent);
       end loop;
@@ -841,7 +1006,10 @@ package body GNATLLVM.Subprograms is
       if Adds_S_Link then
          In_Arg_Types (J) := Void_Ptr_MD;
          In_Arg_Names (J) := Name_Find ("_chain");
+         J := J + 1;
       end if;
+
+      Last_In_Arg := J - 1;
 
       --  Now deal with the result type. We've already set if it it's
       --  simply the return type.
@@ -877,7 +1045,33 @@ package body GNATLLVM.Subprograms is
                                  Field_Names => Out_Arg_Names);
       end case;
 
-      return Fn_Ty (In_Arg_Types, Result_Typ, In_Arg_Names);
+      --  Store the integer extension profile if any arguments or the return
+      --  value need an extension attribute to comply with the ABI.
+
+      if RISCV_C then
+         if LRK = Subprog_Return and then RK = Value_Return
+           and then Ret_Passing.Kind = Unchanged
+         then
+            Extensions (0) := Classify_Integer_Extension (Return_GT);
+         elsif LRK = Out_Return then
+            Extensions (0) := Classify_Integer_Extension
+              (Get_Param_GL_Type (First_Out_Param (E)));
+         end if;
+
+         if (for some Kind of Extensions => Kind /= No_Extension) then
+            Extension_Profiles.Set
+              (E, new Extension_Array'(Extensions (0 .. Last_In_Arg)));
+         end if;
+      end if;
+
+      if Variadic then
+         Variadic_Arg_Counts.Set (E, Last_In_Arg);
+         return Fn_Ty (In_Arg_Types (1 .. Last_Fixed_Arg), Result_Typ,
+                       In_Arg_Names (1 .. Last_Fixed_Arg), Varargs => True);
+      else
+         return Fn_Ty (In_Arg_Types (1 .. Last_In_Arg), Result_Typ,
+                       In_Arg_Names (1 .. Last_In_Arg));
+      end if;
    end Create_Subprogram_Type_Internal;
 
    -----------------------------------
@@ -921,9 +1115,7 @@ package body GNATLLVM.Subprograms is
       --  being sure it's in the same type that we need.
 
       if Present (Func) then
-         return GM (Pointer_Cast (IR_Builder, +Func,
-                                  +Pointer_Type (Subp_Type), S),
-                    GT, Pointer_Type (Subp_Type), Relationship (Func),
+         return GM (+Func, GT, Pointer_Type (Subp_Type), Relationship (Func),
                     Func);
       else
          Func := Add_Function (S, Subp_Type, GT, Is_Builtin => True);
@@ -956,14 +1148,13 @@ package body GNATLLVM.Subprograms is
       Tramp  : constant GL_Value :=
         Array_Alloca (SSI_GL_Type, Size_Const_Int (ULL (72)),
                       Name => "TRAMP");
-      Cvt_Fn : constant GL_Value := Pointer_Cast (Fn, A_Char_GL_Type);
 
    begin
       --  We have to initialize the trampoline and then adjust it and return
       --  that result.
 
       Check_Implicit_Dynamic_Code_Allowed (N);
-      Call (Get_Tramp_Init_Fn, (1 => Tramp, 2 => Cvt_Fn, 3 => Static_Link));
+      Call (Get_Tramp_Init_Fn, (1 => Tramp, 2 => Fn, 3 => Static_Link));
 
       if Enable_Execute_Stack then
          Call (Get_Enable_Execute_Stack_Fn, (1 => Tramp));
@@ -1009,7 +1200,8 @@ package body GNATLLVM.Subprograms is
 
    function Get_From_Activation_Record (E : Evaluable_Kind_Id) return GL_Value
    is
-      BB : Basic_Block_T;
+      Map_Result : GL_Value;
+      BB         : Basic_Block_T;
 
    begin
       --  See if this is a type of object that's passed in activation
@@ -1028,8 +1220,9 @@ package body GNATLLVM.Subprograms is
       then
          --  If we've already recorded this in our map, return that
 
-         if Activation_Var_Map.Contains (E) then
-            return Activation_Var_Map.Element (E);
+         Map_Result := Activation_Var_Map.Get (E);
+         if Present (Map_Result) then
+            return Map_Result;
          end if;
 
          --  Otherwise, do the computations to fetch it. We must do this
@@ -1083,7 +1276,7 @@ package body GNATLLVM.Subprograms is
             --  position, and restore the saved position.
 
             Set_Value_Name (Result, Get_Name (E));
-            Activation_Var_Map.Insert (E, Result);
+            Activation_Var_Map.Set (E, Result);
             Entry_Block_Allocas := Get_Current_Position;
             Position_Builder_At_End (BB);
 
@@ -1184,24 +1377,25 @@ package body GNATLLVM.Subprograms is
          declare
             type String_Access is access constant String;
 
-            PK     : constant Param_Kind      := Get_Param_Kind    (Param);
-            GT     : constant GL_Type         := Get_Param_GL_Type (Param);
-            R      : constant GL_Relationship := Relationship_For_PK (PK, GT);
-            V      : constant GL_Value        :=
-              (if    PK = Foreign_By_Component_Ref
+            PK      : constant Param_Kind      := Get_Param_Kind    (Param);
+            GT      : constant GL_Type         := Get_Param_GL_Type (Param);
+            R       : constant GL_Relationship := Relationship_For_PK (PK, GT);
+            Passing : constant Record_Passing  := RISCV_Parameters.Get (Param);
+            V       : constant GL_Value        :=
+              (if    Passing.Kind /= Unchanged then No_GL_Value
+               elsif PK = Foreign_By_Component_Ref
                then  Get_Param (Func, Param_Num, Full_Component_GL_Type (GT),
                                 No_MD_Type, R)
                elsif PK = In_Value_By_Int
                then  Get_Param (Func, Param_Num, GT,
-                                Int_Ty (Nat (Get_Type_Size (Type_Of (GT)))),
-                                R)
+                                Int_Ty (Get_Type_Size (Type_Of (GT))), R)
                elsif PK_Is_In_Or_Ref (PK)
                then  Get_Param (Func, Param_Num, GT, No_MD_Type, R)
                else  No_GL_Value);
-            P_Name : aliased constant String  := Get_Name (Param);
-            A_Name : aliased constant String  := Get_Name (Param, ".out");
-            P_Num  : Nat                      := Param_Num + 1;
-            Name   : String_Access            := P_Name'Access;
+            P_Name  : aliased constant String  := Get_Name (Param);
+            A_Name  : aliased constant String  := Get_Name (Param, ".out");
+            P_Num   : Nat                      := Param_Num + 1;
+            Name    : String_Access            := P_Name'Access;
 
          begin
             Set_Debug_Pos_At_Node (Param);
@@ -1212,13 +1406,39 @@ package body GNATLLVM.Subprograms is
                C_Set_Entity (V, Param);
             end if;
 
-            --  If this is an out parameter, we have to make a variable for
-            --  it, possibly initialized to our parameter value if this is
-            --  also an in parameter. Otherwise, we can use the parameter
-            --  unchanged. If we make a variable for it, indicate that the
-            --  variable is no longer a parameter.
+            --  If this is a record and the ABI has requirements on how to pass
+            --  it, restore the original value from the function arguments.
 
-            if PK_Is_Out (PK) then
+            if Passing.Kind /= Unchanged then
+               declare
+                  Values : GL_Value_Array (1 .. Passing.Count);
+               begin
+                  for J in Values'Range loop
+                     Values (J) :=
+                       Get_Param (Func, Param_Num + J - 1, GT,
+                                  Passing.Slots (J).MD,
+                                  (if Passing.Kind = Indirect then Reference
+                                   else Unknown));
+                     Set_Value_Name (Values (J),
+                                     (if J = 1 then P_Name
+                                      else P_Name & ".part2"));
+                  end loop;
+
+                  LLVM_Param := Unpack_Record (GT, Passing, Values,
+                                               P_Name & ".local");
+
+                  if Passing.Kind = Ignored then
+                     P_Num := 0;
+                  end if;
+               end;
+
+            --  Otherwise, if this is an out parameter, we have to make a
+            --  variable for it, possibly initialized to our parameter value if
+            --  this is also an in parameter. Otherwise, we can use the
+            --  parameter unchanged. If we make a variable for it, indicate
+            --  that the variable is no longer a parameter.
+
+            elsif PK_Is_Out (PK) then
                P_Num      := 0;
                LLVM_Param := Allocate_For_Type
                  (GT,
@@ -1244,9 +1464,9 @@ package body GNATLLVM.Subprograms is
                      E    => Param,
                      Name => Name.all);
 
-                  Val := Ptr_To_Relationship (LLVM_Param, Pointer_Type (MD),
-                                              Reference_To_Unknown);
-                  Set_Unknown_MD (Val, MD);
+                  Val := G_Is_Relationship (LLVM_Param, GT,
+                                            Reference_To_Unknown,
+                                            Unknown_MD => MD);
                   Store (V, Val);
                   C_Set_Entity  (LLVM_Param, Param);
                end;
@@ -1279,7 +1499,7 @@ package body GNATLLVM.Subprograms is
             --  fat pointer.
 
             elsif PK = Foreign_By_Component_Ref then
-               LLVM_Param := Ptr_To_Ref (V, GT);
+               LLVM_Param := G_Is_Ref (V, GT);
 
                if not Is_Constrained (GT) then
                   declare
@@ -1342,7 +1562,7 @@ package body GNATLLVM.Subprograms is
                if not Has_Bounds_In_Fat_Pointer (GT) then
                   Create_Invariant_Start
                     (Get (LLVM_Param, Reference_To_Bounds),
-                     Get_Bound_Size (GT));
+                     Get_Bound_Size_In_Bytes (GT));
                end if;
 
                if Ekind (Param) = E_In_Parameter then
@@ -1360,7 +1580,9 @@ package body GNATLLVM.Subprograms is
             Set_Value (Param, LLVM_Param);
             Next_Formal_With_Extras (Param);
 
-            if PK_Is_In_Or_Ref (PK) then
+            if Passing.Kind /= Unchanged then
+               Param_Num := Param_Num + Passing.Count;
+            elsif PK_Is_In_Or_Ref (PK) then
                Param_Num := Param_Num + 1;
             end if;
          end;
@@ -1380,6 +1602,8 @@ package body GNATLLVM.Subprograms is
             when Subprog_Return =>
                if RK = RK_By_Reference then
                   Build_Ret (Get_Undef_Ref (Return_GT));
+               elsif RISCV_ABI.Record_Result (E).Kind /= Unchanged then
+                  Build_Ret (Get_Undef_Fn_Ret (Func));
                else
                   Build_Ret (Get_Undef (Return_GT));
                end if;
@@ -1398,7 +1622,7 @@ package body GNATLLVM.Subprograms is
       Pop_Debug_Scope;
       Leave_Subp;
       Reset_Block_Tables;
-      Activation_Var_Map.Clear;
+      Activation_Var_Map.Reset;
       Current_Subp := Empty;
    end Emit_One_Body;
 
@@ -1473,7 +1697,7 @@ package body GNATLLVM.Subprograms is
          Elabs (J) := Elaborations.Table (J);
       end loop;
 
-      Elaborations.Set_Last (0);
+      Elaborations.Clear;
       Append_Range (1, Old_Pos);
       Append_Range (New_Start + 1, Elabs'Last);
       Append_Range (Old_Pos + 1, New_Start);
@@ -1486,6 +1710,67 @@ package body GNATLLVM.Subprograms is
            First_Body_Elab_Idx + Elaborations.Last - New_Start;
       end if;
    end Reorder_Elab_Table;
+
+   ------------------------------------
+   -- Add_Common_Function_Attributes --
+   ------------------------------------
+
+   procedure Add_Common_Function_Attributes (Func : GL_Value) is
+   begin
+      if Size_Opt_Level = 1 then
+         Add_Optimize_For_Size_Attribute (Func);
+      end if;
+
+      Add_Named_Attribute (Func, "target-cpu", CPU.all);
+
+      if Tune_CPU /= null then
+         Add_Named_Attribute (Func, "tune-cpu", Tune_CPU.all);
+      end if;
+
+      if Features.all /= "" then
+         Add_Named_Attribute (Func, "target-features", Features.all);
+      end if;
+
+      if Need_Unwind_Tables then
+         Add_Uwtable_Attribute (Func);
+      end if;
+
+      if Force_Frame_Pointers then
+         Add_Named_Attribute (Func, "frame-pointer", "all");
+      end if;
+
+      if No_Red_Zone then
+         Add_No_Red_Zone_Attribute (Func);
+      end if;
+
+      if No_Tail_Calls then
+         Add_Named_Attribute (Func, "disable-tail-calls", "true");
+      end if;
+
+      if No_Builtins then
+         Add_Named_Attribute (Func, "no-builtins", "");
+      end if;
+
+      if Enable_Fuzzer then
+         Add_Opt_For_Fuzzing_Attribute (Func);
+      end if;
+
+      if Enable_Address_Sanitizer then
+         Add_Sanitize_Address_Attribute (Func);
+      end if;
+
+      if Enable_HW_Address_Sanitizer then
+         Add_Sanitize_HW_Address_Attribute (Func);
+      end if;
+
+      if No_Implicit_Float then
+         Add_No_Implicit_Float_Attribute (Func);
+      end if;
+
+      if Protect_Returns then
+         Add_Hardware_Shadow_Stack_Attribute (Func);
+      end if;
+   end Add_Common_Function_Attributes;
 
    --------------------
    -- Emit_Elab_Proc --
@@ -1542,6 +1827,32 @@ package body GNATLLVM.Subprograms is
          LLVM_Func := Add_Function (Name, Fn_Ty ((1 .. 0 => <>), Void_Ty),
                                     Void_GL_Type,
                                     Is_Builtin => True);
+
+         --  We emit a body for this function, so it needs the same
+         --  attributes as any other subprogram. Add_Function does not add
+         --  them and we do not go through Create_Subprogram here. The
+         --  Ada_Main_Elabb branch above does, so it already has them.
+         --
+         --  The inlining attributes are deliberately not among these. They
+         --  are read off a GNAT entity, which an elaboration procedure does
+         --  not have, and there is nothing to control: an elaboration
+         --  procedure carries no pragma and is called exactly once, from
+         --  the elaboration of the unit that owns it.
+
+         Add_Common_Function_Attributes (LLVM_Func);
+
+         --  We also have to mark it DSO-local, which for a function we
+         --  define ourselves is Emit_One_Body's job. Note that this is not
+         --  the weaker condition Create_Subprogram uses: that one has to
+         --  cope with a subprogram that we may only be declaring, such as
+         --  an imported one, which must keep its GOT relocation when
+         --  generating position-independent code. An elaboration procedure
+         --  always has a body, right here, so it gets the same
+         --  unconditional treatment as any other body.
+
+         if not DSO_Preemptable then
+            Set_DSO_Local (LLVM_Func);
+         end if;
       end if;
 
       --  Do the mechanics of setting up the elab procedure
@@ -1599,7 +1910,7 @@ package body GNATLLVM.Subprograms is
       In_Elab_Proc_Stmts := False;
       Pop_Debug_Scope;
       Leave_Subp;
-      Activation_Var_Map.Clear;
+      Activation_Var_Map.Reset;
 
       --  Check if the function that we made actually does something. It
       --  does if any basic block has an instruction other than a branch or
@@ -1682,15 +1993,19 @@ package body GNATLLVM.Subprograms is
    ---------------------------
 
    procedure Emit_Return_Statement (N : N_Simple_Return_Statement_Id) is
-      GT   : constant GL_Type          := Full_GL_Type (Current_Subp);
-      RK   : constant Return_Kind      := Get_Return_Kind (Current_Subp);
-      LRK  : constant L_Ret_Kind       := Get_L_Ret_Kind (Current_Subp);
-      Expr : constant Opt_N_Subexpr_Id := Expression (N);
-      E    : constant Entity_Id        :=
+      GT      : constant GL_Type          := Full_GL_Type (Current_Subp);
+      RK      : constant Return_Kind      := Get_Return_Kind (Current_Subp);
+      LRK     : constant L_Ret_Kind       := Get_L_Ret_Kind (Current_Subp);
+      Expr    : constant Opt_N_Subexpr_Id := Expression (N);
+      E       : constant Entity_Id        :=
         (if   Present (Expr) and then Nkind (Expr) = N_Identifier
          then Entity (Expr) else Empty);
-      V    : GL_Value                  := No_GL_Value;
-      Pad  : Value_T;
+      Passing : constant Record_Passing   :=
+        (if RK in Value_Return | None
+         then RISCV_ABI.Record_Result (Current_Subp)
+         else No_Record_Passing);
+      V       : GL_Value                  := No_GL_Value;
+      Pad     : Value_T;
 
    begin
       --  Start by handling our expression, if any. Note that we ignore
@@ -1700,13 +2015,25 @@ package body GNATLLVM.Subprograms is
       if Present (Expression (N))
         and then not (Emit_C and then Is_Zero_Size (GT))
       then
-         pragma Assert (RK /= None);
+         pragma Assert (RK /= None or else Passing.Kind = Ignored);
 
          --  If there's a parameter for the address to which to copy the
          --  return value, do the copy instead of returning the value.
 
          if RK = Return_By_Parameter then
             Emit_Assignment (Return_Address_Param, Expr);
+
+         --  If the return value is an ignored record, only emit the expression
+         --  for side effects.
+
+         elsif Passing.Kind = Ignored then
+            Discard (Emit_Conversion (Expr, GT));
+
+         --  If the return value is a record handled by our ABI implementation,
+         --  pack it as needed.
+
+         elsif Passing.Kind /= Unchanged then
+            V := Pack_Return (Emit_Conversion (Expr, GT), Passing, N);
 
          --  If we return by reference do just that. We don't do this if a
          --  Storage_Pool is specified unless this is the variable from
@@ -1870,7 +2197,7 @@ package body GNATLLVM.Subprograms is
             end loop;
          end if;
 
-         return Pointer_Cast (Result, A_Char_GL_Type, "static.link");
+         return G_Is (Result, A_Char_GL_Type);
       else
          return Get_Undef (A_Char_GL_Type);
       end if;
@@ -1894,8 +2221,7 @@ package body GNATLLVM.Subprograms is
       if Present (Proc) and then Has_Activation_Record (Proc)
         and then Present (Subps.Table (Subp_Index (Proc)).ARECnF)
       then
-         S_Link := Pointer_Cast (Get_Static_Link (Proc),
-                                 Full_GL_Type (Extra_Formals (Proc)));
+         S_Link := Get_Static_Link (Proc);
       elsif Uses_Explicit_Activation_Record_Parameter then
          S_Link := Get_Undef (A_Char_GL_Type);
       end if;
@@ -1933,8 +2259,9 @@ package body GNATLLVM.Subprograms is
             Ret_GT   : constant GL_Type  :=
               Related_Type (Return_Address_Param);
             Ret_Size : constant GL_Value :=
-              To_Bytes (Get_Type_Size (Ret_GT, Max_Size =>
-                                         Is_Unconstrained_Record (Ret_GT)));
+              Get_Type_Size_In_Bytes (Ret_GT,
+                                      Max_Size =>
+                                        Is_Unconstrained_Record (Ret_GT));
 
          begin
             --  If both sizes are constant, our size must be no larger than
@@ -1967,7 +2294,7 @@ package body GNATLLVM.Subprograms is
          declare
             Result : constant GL_Value  :=
               Mark_Pristine (Call (Emit_Entity (Proc),
-                                   Add_Static_Link (Proc, Args)));
+                                   Add_Static_Link (Proc, Args), E => Proc));
             Formal : Opt_Formal_Kind_Id := First_Formal_With_Extras (Proc);
             GT     : GL_Type;
 
@@ -1994,7 +2321,7 @@ package body GNATLLVM.Subprograms is
 
    procedure Call_Dealloc (Proc : E_Procedure_Id; Args : GL_Value_Array) is
    begin
-      Call (Emit_Entity (Proc), Add_Static_Link (Proc, Args));
+      Call (Emit_Entity (Proc), Add_Static_Link (Proc, Args), E => Proc);
    end Call_Dealloc;
 
    ---------------------------
@@ -2049,9 +2376,7 @@ package body GNATLLVM.Subprograms is
 
          begin
             V := Emit_Entity (Alias (E));
-            return (if   Type_Of (V) /= MD
-                    then Ptr_To_Relationship (V, MD, Reference_To_Subprogram)
-                    else V);
+            return (if   Type_Of (V) /= MD then G_Is (V, MD) else V);
          end;
       end if;
 
@@ -2105,7 +2430,7 @@ package body GNATLLVM.Subprograms is
                        (Insert_Value (Get_Undef_Relationship
                                         (DT, Fat_Reference_To_Subprogram),
                                       S_Link, 1),
-                        Pointer_Cast (V, A_Char_GL_Type), 0);
+                        V, 0);
                   end if;
                end;
             elsif Attr = Attribute_Address then
@@ -2177,7 +2502,9 @@ package body GNATLLVM.Subprograms is
       RK               : constant Return_Kind  := Get_Return_Kind   (Subp_Typ);
       LRK              : constant L_Ret_Kind   := Get_L_Ret_Kind    (Subp_Typ);
       Return_GT        : constant GL_Type      := Full_GL_Type      (Subp_Typ);
-      Orig_Arg_Count   : constant Nat          := Number_In_Params  (Subp_Typ);
+      Ret_Passing      : constant Record_Passing :=
+        (if RK = RK_By_Reference then No_Record_Passing
+         else RISCV_ABI.Record_Result (Subp_Typ));
       Out_Arg_Count    : constant Nat          := Number_Out_Params (Subp_Typ);
       Out_Param        : Opt_Formal_Kind_Id    := First_Out_Param   (Subp_Typ);
       No_Adjust_LV     : constant Boolean      := Contains_Discriminant (N);
@@ -2195,8 +2522,9 @@ package body GNATLLVM.Subprograms is
                    and then Uses_Explicit_Activation_Record_Parameter
                    and then not Foreign);
       Arg_Count        : constant Nat          :=
-        Orig_Arg_Count + (if This_Adds_S_Link then 1 else 0) +
-          (if RK = Return_By_Parameter then 1 else 0);
+        (if Is_Varargs_Function (Fn_Typ)
+         then Variadic_Arg_Counts.Get (Subp_Typ)
+         else Parameter_Count (Fn_Typ));
       Args             : GL_Value_Array (1 .. Arg_Count);
       WBs              : WB_Array       (1 .. Arg_Count) :=
         (others => (No_GL_Value, No_GL_Value, Empty, null, No_BRD,
@@ -2320,7 +2648,7 @@ package body GNATLLVM.Subprograms is
          while not Our_Bitfield loop
             case Nkind (N) is
                when N_Selected_Component =>
-                  if Is_Bitfield_By_Rep (Entity (Selector_Name (N))) then
+                  if Is_Bitfield_By_Rep (Selector_Field (N)) then
                      Our_Bitfield := True;
                   end if;
 
@@ -2419,6 +2747,8 @@ package body GNATLLVM.Subprograms is
             GT   : constant GL_Type         := Get_Param_GL_Type (Param);
             PK   : constant Param_Kind      := Get_Param_Kind    (Param);
             R    : constant GL_Relationship := Relationship_For_PK (PK, GT);
+            Passing : constant Record_Passing :=
+              RISCV_Parameters.Get (Param);
             F    : Opt_Record_Field_Kind_Id := Empty;
             Idxs : Access_GL_Value_Array    := null;
             LHS  : GL_Value                 := No_GL_Value;
@@ -2434,7 +2764,18 @@ package body GNATLLVM.Subprograms is
                Clear_LValue_List;
             end if;
 
-            if PK_Is_In_Or_Ref (PK) then
+            if Passing.Kind /= Unchanged then
+               declare
+                  Values : constant GL_Value_Array :=
+                    Pack_Record (Emit_Conversion (Actual, GT), Passing,
+                                 Actual);
+               begin
+                  if Passing.Count > 0 then
+                     Args (In_Idx .. In_Idx + Passing.Count - 1) := Values;
+                  end if;
+                  In_Idx := In_Idx + Passing.Count;
+               end;
+            elsif PK_Is_In_Or_Ref (PK) then
 
                --  If the param isn't passed by reference, convert the
                --  value to the parameter's type. If it is, convert the
@@ -2524,9 +2865,9 @@ package body GNATLLVM.Subprograms is
                      --  Now convert to a pointer to the proper type
 
                      Arg := (if    PK = Foreign_By_Ref
-                             then  Ptr_To_Relationship (Get (Arg, R), GT, R)
+                             then  G_Is_Relationship (Get (Arg, R), GT, R)
                              elsif PK = Foreign_By_Component_Ref
-                             then  Ptr_To_Relationship
+                             then  G_Is_Relationship
                                (Get (Arg, R),
                                 Full_Component_GL_Type (GT), R)
                              else  Get (Convert_Ref (Arg, GT), R));
@@ -2548,14 +2889,29 @@ package body GNATLLVM.Subprograms is
 
                      begin
                         Arg := Get (Arg, Reference);
-                        Arg := Ptr_To_Relationship (Get (Arg, Reference),
-                                                    Pointer_Type (MD),
-                                                    Reference_To_Unknown);
-                        Set_Unknown_MD (Arg, MD);
+                        Arg := G_Is_Relationship (Get (Arg, Reference), GT,
+                                                  Reference_To_Unknown,
+                                                  Unknown_MD => MD);
                         Arg := Load (Arg);
                      end;
                   else
                      Arg := Get (Arg, Data);
+
+                     --  If this is a variadic argument, apply the promotions
+                     --  required by the C standard.
+
+                     if PK = In_Value and then Is_Varargs_Function (Fn_Typ)
+                       and then In_Idx > Parameter_Count (Fn_Typ)
+                     then
+                        declare
+                           Promoted_GT : constant GL_Type :=
+                             Variadic_Promotion (GT);
+                        begin
+                           if GT /= Promoted_GT then
+                              Arg := Convert (Arg, Promoted_GT);
+                           end if;
+                        end;
+                     end if;
                   end if;
                end if;
 
@@ -2619,20 +2975,35 @@ package body GNATLLVM.Subprograms is
 
       case LRK is
          when Void =>
-            Call (LLVM_Func, Fn_Typ, Args);
+            Call (LLVM_Func, Fn_Typ, Args, E => Subp_Typ,
+                  CG_Loc => Sloc (N),
+                  SRet   => (if Ret_Passing.Kind = Indirect
+                             then Type_Of (Return_GT) else No_MD_Type));
 
-            --  If we're emitting C and the return type is of zero size,
-            --  we may get here, in which case our result is undef.
+            --  If we're emitting C and the return type is of zero size, or if
+            --  the target ABI says to ignore the return value (as in the case
+            --  of a zero-size values on RISC-V), we may get here, in which
+            --  case our result is undef.
 
-            if Emit_C and then Is_Zero_Size (Return_GT) then
+            if Ret_Passing.Kind = Ignored
+              or else (Emit_C and then Is_Zero_Size (Return_GT))
+            then
                Result := Get_Undef (Return_GT);
             end if;
 
          when Subprog_Return =>
             if RK = RK_By_Reference then
-               Result := Call_Ref (LLVM_Func, Fn_Typ, Args);
+               Result := Call_Ref (LLVM_Func, Fn_Typ, Args,
+                                   E => Subp_Typ, CG_Loc => Sloc (N));
+            elsif Ret_Passing.Kind in Coerced | Expanded then
+               Result := Unpack_Return
+                 (Return_GT,
+                  Call_Relationship (LLVM_Func, Fn_Typ, Args, Unknown,
+                                     E => Subp_Typ, CG_Loc => Sloc (N)),
+                  Ret_Passing);
             else
-               Result := Call (LLVM_Func, Fn_Typ, Args);
+               Result := Call (LLVM_Func, Fn_Typ, Args, E => Subp_Typ,
+                               CG_Loc => Sloc (N));
             end if;
 
          when Out_Return =>
@@ -2641,13 +3012,15 @@ package body GNATLLVM.Subprograms is
 
             Write_Back
               (Out_LHSs (1), Out_Flds (1), Out_Idxs (1), Out_BRDs (1),
-               Call (LLVM_Func, Fn_Typ, Args, Get_Param_GL_Type (Out_Param)),
+               Call (LLVM_Func, Fn_Typ, Args, Get_Param_GL_Type (Out_Param),
+                     E => Subp_Typ, CG_Loc => Sloc (N)),
                LVs => Out_LVs (1),
                VFA => Out_VFAs (1));
 
          when Struct_Out | Struct_Out_Subprog =>
             Actual_Return :=
-              Call_Relationship (LLVM_Func, Fn_Typ, Args, Unknown);
+              Call_Relationship (LLVM_Func, Fn_Typ, Args, Unknown,
+                                 E => Subp_Typ, CG_Loc => Sloc (N));
 
             --  First extract the return value (possibly returned by-ref)
 
@@ -2753,7 +3126,7 @@ package body GNATLLVM.Subprograms is
                --  If we have a static address, we can put it in the
                --  initializer.
 
-               if Is_Static_Address (Addr_Expr) then
+               if Is_Static_Or_Address (Addr_Expr) then
                   if No (Addr) then
                      Addr := Emit_Expression (Addr_Expr);
                   end if;
@@ -2819,13 +3192,8 @@ package body GNATLLVM.Subprograms is
       Return_DT   : constant GL_Type     :=
           (if   Is_Access_Type (Return_GT)
            then Full_Designated_GL_Type (Return_GT) else No_GL_Type);
-      Pure_Func   : constant Boolean     := Has_Pragma_Pure_Function (E);
       LLVM_Func   : GL_Value             := Get_Dup_Global_Value (E);
       Param_Num   : Natural              := 0;
-      Readonly    : Boolean              :=
-          Pure_Func or else (Is_Pure (E) and then not Is_Imported
-                             and then Ekind (E) = E_Function);
-      UID         : constant Unique_Id   := New_Unique_Id;
       Formal      : Opt_Formal_Kind_Id;
 
    begin
@@ -2835,10 +3203,8 @@ package body GNATLLVM.Subprograms is
       --  have the same type. Convert it to it if not.
 
       if Present (LLVM_Func) and then Type_Of (LLVM_Func) /= Subp_P_Type then
-         LLVM_Func :=
-           GM (Pointer_Cast (IR_Builder, +LLVM_Func, +Subp_P_Type, Subp_Name),
-               Return_GT, Subp_P_Type, Relationship (LLVM_Func),
-               LLVM_Func);
+         LLVM_Func := GM (+LLVM_Func, Return_GT, Subp_P_Type,
+                          Relationship (LLVM_Func), LLVM_Func);
       elsif No (LLVM_Func) then
          LLVM_Func := Add_Function (Actual_Name, Subp_Type, Full_GL_Type (E));
 
@@ -2872,8 +3238,9 @@ package body GNATLLVM.Subprograms is
 
          if not DSO_Preemptable
            and then Get_Linkage (LLVM_Func) /= External_Weak_Linkage
-           and then (Get_Linkage (LLVM_Func) /= External_Linkage
-                       or else Reloc_Mode in Reloc_Static | Reloc_Default)
+           and then (Is_Windows_Target
+                     or else Get_Linkage (LLVM_Func) /= External_Linkage
+                     or else Reloc_Mode in Reloc_Static | Reloc_Default)
          then
             Set_DSO_Local (LLVM_Func);
          end if;
@@ -2886,46 +3253,23 @@ package body GNATLLVM.Subprograms is
          --  Now deal with function and parameter attributes.
          --  ??? We don't handle some return value attributes yet.
 
-         if CPU.all /= "generic" then
-            Add_Named_Attribute (LLVM_Func, "target-cpu", CPU.all);
-         end if;
-
-         if Tune_CPU /= null then
-            Add_Named_Attribute (LLVM_Func, "tune-cpu", Tune_CPU.all);
-         end if;
-
-         if Features.all /= "" then
-            Add_Named_Attribute (LLVM_Func, "target-features", Features.all);
-         end if;
-
-         Add_Inline_Attribute (LLVM_Func, E);
-
-         if SEH then
-            Add_Uwtable_Attribute (LLVM_Func);
-         end if;
-
-         if Force_Frame_Pointers then
-            Add_Named_Attribute (LLVM_Func, "frame-pointer", "all");
-         end if;
-
-         if No_Tail_Calls then
-            Add_Named_Attribute (LLVM_Func, "disable-tail-calls", "true");
-         end if;
-
-         if No_Builtins then
-            Add_Named_Attribute (LLVM_Func, "no-builtins", "");
-         end if;
+         Add_Common_Function_Attributes (LLVM_Func);
+         Add_Inline_Attribute           (LLVM_Func, E);
+         Add_Subprogram_Extension_Attributes
+           (+LLVM_Func, E, Call_Site => False);
 
          if No_Return (E) then
             Set_Does_Not_Return (LLVM_Func);
-            Readonly := False;
          end if;
 
          if RK = Return_By_Parameter then
+            if RISCV_ABI.Record_Result (E).Kind = Indirect then
+               Add_Struct_Return_Attribute (LLVM_Func, Type_Of (Return_GT));
+            end if;
+
             Add_Dereferenceable_Attribute (LLVM_Func, Param_Num, Return_GT);
             Add_Noalias_Attribute         (LLVM_Func, Param_Num);
             Add_Nocapture_Attribute       (LLVM_Func, Param_Num);
-            Readonly  := False;
             Param_Num := Param_Num + 1;
          elsif Get_L_Ret_Kind (E) = Subprog_Return then
             if RK = Value_Return and then Is_Access_Type (Return_GT)
@@ -2942,46 +3286,31 @@ package body GNATLLVM.Subprograms is
             end if;
          end if;
 
-         if Enable_Fuzzer then
-            Add_Opt_For_Fuzzing_Attribute (LLVM_Func);
-         end if;
-
-         if Enable_Address_Sanitizer then
-            Add_Sanitize_Address_Attribute (LLVM_Func);
-         end if;
-
-         if No_Implicit_Float then
-            Add_No_Implicit_Float_Attribute (LLVM_Func);
-         end if;
-
          Formal := First_Formal_With_Extras (E);
          while Present (Formal) loop
             declare
                PK : constant Param_Kind := Get_Param_Kind    (Formal);
                GT : constant GL_Type    := Get_Param_GL_Type (Formal);
+               Passing : constant Record_Passing :=
+                 RISCV_Parameters.Get (Formal);
                DT : constant GL_Type    :=
                  (if   Is_Access_Type (GT) then Full_Designated_GL_Type (GT)
                   else No_GL_Type);
 
             begin
-               --  If we can write a reference parameter, the function is not
-               --  Readonly. Likewise if this is an In parameter of type
-               --  Address since we may use it to write through. But allow
-               --  Address if we also have Pure_Function.
-
-               if (PK_Is_Reference (PK) and then PK /= PK_By_Ref_In)
-                 or else (PK = In_Value and then Is_Descendant_Of_Address (GT)
-                            and then not Pure_Func)
-               then
-                  Readonly := False;
-               end if;
-
                --  Verify that the convention is valid and compute
                --  any parameter attributes.
 
                Check_Convention (Formal);
 
-               if PK = Activation_Record then
+               if Is_Varargs_Function (Subp_Type)
+                 and then Nat (Param_Num) >= Parameter_Count (Subp_Type)
+               then
+                  --  Variadic arguments are represented with an ellipsis in
+                  --  LLVM function declarations; they can't have attributes.
+
+                  null;
+               elsif PK = Activation_Record then
                   Add_Dereferenceable_Attribute (LLVM_Func, Param_Num, DT);
                   Add_Noalias_Attribute         (LLVM_Func, Param_Num);
                   Add_Nocapture_Attribute       (LLVM_Func, Param_Num);
@@ -3025,8 +3354,6 @@ package body GNATLLVM.Subprograms is
                  and then not Is_Unconstrained_Array (DT)
                  and then Ekind (DT) /= E_Subprogram_Type
                then
-                  Readonly := False;
-
                   if Can_Never_Be_Null (GT) then
                      Add_Dereferenceable_Attribute (LLVM_Func, Param_Num, DT);
                   else
@@ -3039,8 +3366,9 @@ package body GNATLLVM.Subprograms is
                   end if;
                end if;
 
-               if PK_Is_In_Or_Ref (PK) then
-                  C_Set_Parameter (UID, Nat (Param_Num), Formal);
+               if Passing.Kind /= Unchanged then
+                  Param_Num := Param_Num + Natural (Passing.Count);
+               elsif PK_Is_In_Or_Ref (PK) then
                   Param_Num := Param_Num + 1;
                end if;
 
@@ -3050,19 +3378,10 @@ package body GNATLLVM.Subprograms is
 
       end if;
 
-      --  Save the value for this subprogram and possibly set it readonly
+      --  Save the value for this subprogram
 
       Set_Value (E, LLVM_Func);
-      C_Set_Function (UID, LLVM_Func);
-      C_Set_Entity   (LLVM_Func, E);
-
-      --  If this is a function that only reads memory, declare it as
-      --  such. Note that we have to exclude procedures above due to
-      --  RM 10.2.1(18), 11.6(5), and 1.1.3(12).
-
-      if Readonly then
-         Add_Readonly_Attribute (LLVM_Func);
-      end if;
+      C_Set_Entity (LLVM_Func, E);
 
       --  Deal with our subprogram name being that of an elab proc
 
@@ -3089,6 +3408,8 @@ package body GNATLLVM.Subprograms is
                       2 => MD_String ("kernel"),
                       3 => Const_32_As_Metadata (Uint_1))));
       end if;
+
+      Create_Subprogram_Declaration (LLVM_Func, E);
 
       return LLVM_Func;
    end Create_Subprogram;
@@ -3120,6 +3441,7 @@ package body GNATLLVM.Subprograms is
       Activation_Rec_Param := No_GL_Value;
       Return_Address_Param := No_GL_Value;
       Entry_Block_Allocas  := No_Position_T;
+      Dummy_Memory         := No_Value_T;
       Position_Builder_At_End (Create_Basic_Block ("entry"));
    end Enter_Subp;
 
@@ -3214,5 +3536,46 @@ package body GNATLLVM.Subprograms is
          end if;
       end loop;
    end Add_Functions_To_Module;
+
+   -------------------------
+   -- Emit_Null_Statement --
+   -------------------------
+
+   procedure Emit_Null_Statement (N : N_Null_Statement_Id) is
+   begin
+      --  When emitting debug info, emit some code for a null
+      --  statement.  This will let a debugger stop here.  However,
+      --  emit something that optimizers will normally delete;
+      --  something like "llvm.sideeffect" might negatively affect
+      --  optimization.
+      if Emit_Debug_Info and then not Emit_C and then Comes_From_Source (N)
+         and then Get_Insert_Block (IR_Builder) /= null
+      then
+         --  Allocate the memory just once per subprogram, and hoist
+         --  it to the entry block; this avoids a potential problem
+         --  with alloca in a loop.
+         if Dummy_Memory = No_Value_T then
+            declare
+               Current_BB : constant Basic_Block_T := Get_Insert_Block;
+            begin
+               Set_Current_Position (Entry_Block_Allocas);
+               Dummy_Memory := Alloca (IR_Builder, Byte_T, "");
+               Position_Builder_At_End (Current_BB);
+            end;
+         end if;
+
+         declare
+            Zero : constant Value_T :=
+              Const_Int (Byte_T, 0, False);
+            Store : constant Value_T :=
+              Build_Store (IR_Builder, Zero, Dummy_Memory);
+         begin
+            --  Explicitly use a non-volatile store.  This will
+            --  normally be preserved at -O0 but be removed at higher
+            --  optimization levels.
+            Set_Volatile (Store, False);
+         end;
+      end if;
+   end Emit_Null_Statement;
 
 end GNATLLVM.Subprograms;

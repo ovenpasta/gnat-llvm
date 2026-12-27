@@ -87,12 +87,12 @@ package body GNATLLVM.Aliasing is
    --  check for that and invalidate the group if so.
 
    type UC_Group_Idx is new Nat;
-   Empty_UC_Group_Idx : constant UC_Group_Idx := 0;
+   No_UC_Group_Idx : constant UC_Group_Idx := 0;
 
    function No      (Idx : UC_Group_Idx) return Boolean is
-     (Idx = Empty_UC_Group_Idx);
+     (Idx = No_UC_Group_Idx);
    function Present (Idx : UC_Group_Idx) return Boolean is
-     (Idx /= Empty_UC_Group_Idx);
+     (Idx /= No_UC_Group_Idx);
 
    type UC_Entry is record
       TE    : Type_Kind_Id;
@@ -190,10 +190,9 @@ package body GNATLLVM.Aliasing is
    --  definition of base type or using a parent relationship among
    --  tagged types.
 
-   function Universal_Aliasing_Including_Bases
-     (TE : Type_Kind_Id) return Boolean;
-   --  Return True iff TE or any base type for aliasing has Universal_Aliasing
-   --  set.
+   function Effective_Universal_Aliasing (TE : Type_Kind_Id) return Boolean;
+   --  Return True iff TE or any base or component type for aliasing has
+   --  Universal_Aliasing set.
 
    function Get_TBAA_Type
      (TE : Void_Or_Type_Kind_Id; Kind : TBAA_Kind) return Metadata_T;
@@ -255,7 +254,7 @@ package body GNATLLVM.Aliasing is
      with Pre  => Present (MD) and then Our_Size_In_Bytes /= 0
                   and then (Offset = 0 or else Is_Struct_Tag (MD))
                   and then (Is_Struct_Tag (MD)
-                              or else Our_Size_In_Bytes = Size_In_Bytes (MD)),
+                            or else Our_Size_In_Bytes = Size_In_Bytes (MD)),
           Post => Present (Extract_Access_Type'Result)
                   and then Offset'Old >= Offset;
    --  MD is a type tag and we are doing an access of Size_In_Bytes wide
@@ -313,19 +312,20 @@ package body GNATLLVM.Aliasing is
 
    end Base_Type_For_Aliasing;
 
-   ----------------------------------------
-   -- Universal_Aliasing_Including_Bases --
-   ----------------------------------------
+   ----------------------------------
+   -- Effective_Universal_Aliasing --
+   ----------------------------------
 
-   function Universal_Aliasing_Including_Bases
-     (TE : Type_Kind_Id) return Boolean
+   function Effective_Universal_Aliasing (TE : Type_Kind_Id) return Boolean
    is
       BT : constant Type_Kind_Id := Base_Type_For_Aliasing (TE);
 
    begin
       return Universal_Aliasing (TE)
-        or else (BT /= TE and then Universal_Aliasing_Including_Bases (BT));
-   end Universal_Aliasing_Including_Bases;
+        or else (BT /= TE and then Effective_Universal_Aliasing (BT))
+        or else (Is_Array_Type (TE)
+                 and then Effective_Universal_Aliasing (Component_Type (TE)));
+   end Effective_Universal_Aliasing;
 
    --------------------
    -- Search_For_UCs --
@@ -420,21 +420,24 @@ package body GNATLLVM.Aliasing is
       ------------------
 
       function Check_For_UC (N : Node_Id) return Traverse_Result is
-         STE : Type_Kind_Id;
-         TTE : Type_Kind_Id;
+         Valid : Boolean := True;
+         STE   : Type_Kind_Id;
+         TTE   : Type_Kind_Id;
+         SDT   : Type_Kind_Id;
+         TDT   : Type_Kind_Id;
 
          function OK_Unit
            (N  : N_Validate_Unchecked_Conversion_Id;
             TE : Type_Kind_Id) return Boolean
          is
            (In_Same_Extended_Unit (N, TE)
-              or else In_Extended_Main_Code_Unit (TE));
+            or else In_Extended_Main_Code_Unit (TE));
          --  We can do something with TE if it's either in the code unit
          --  that we're compiling or in the same (extended) unit as the UC.
 
          function Is_Data_Access_Type (TE : Type_Kind_Id) return Boolean is
            (Is_Access_Type (TE)
-              and then Ekind (TE) /= E_Access_Subprogram_Type);
+            and then Ekind (TE) /= E_Access_Subprogram_Type);
          --  We don't want to treat access to subprogram as an access type
          --  since we never load a subprogram as data.
 
@@ -446,91 +449,103 @@ package body GNATLLVM.Aliasing is
             Scan (Library_Unit (N));
             return OK;
 
-         --  Ignore if this is generic
+            --  Ignore if this is generic
 
          elsif Is_Generic_Item (N) then
             return Skip;
 
          --  All we care about are N_Validate_Unchecked_Conversion nodes
-         --  between access types. If the target type has
-         --  No_Strict_Aliasing set, we're taking care of this another way,
-         --  so we're OK here.
+         --  between access types and only if we're optimizing.
 
-         elsif Nkind (N) /= N_Validate_Unchecked_Conversion then
+         elsif Nkind (N) /= N_Validate_Unchecked_Conversion
+           or else Code_Gen_Level = Code_Gen_Level_None
+         then
             return OK;
          end if;
 
          STE := Get_Fullest_View (Source_Type (N));
          TTE := Get_Fullest_View (Target_Type (N));
 
-         if not Is_Data_Access_Type (STE)
-           or else not Is_Data_Access_Type (TTE)
-           or else No_Strict_Aliasing (TTE)
+         if not Is_Data_Access_Type (STE) or else not Is_Data_Access_Type (TTE)
+         then
+            return OK;
+         end if;
+
+         --  If the target type isn't an unconstained array and has
+         --  No_Strict_Aliasing set, we're taking care of this another way,
+         --  so we're OK here.
+
+         SDT := Full_Designated_Type (STE);
+         TDT := Full_Designated_Type (TTE);
+
+         if not Is_Unconstrained_Array (TDT) and then No_Strict_Aliasing (TTE)
          then
             return OK;
          end if;
 
          --  There's a potential issue with these types, so we have to check
          --  further and possibly take some action.
+         --
+         --  If the the target is either the same or a subtype of the
+         --  source, we have nothing to do. This can happen when we have
+         --  two access types to the same underlying type or in some
+         --  subtype cases. Likewise if the source or target has been
+         --  marked for universal aliasing.
 
-         declare
-            SDT   : constant Type_Kind_Id := Full_Designated_Type (STE);
-            TDT   : constant Type_Kind_Id := Full_Designated_Type (TTE);
-            Valid : Boolean               := True;
+         if Is_Subtype_For_Aliasing (TDT, SDT)
+           or else Effective_Universal_Aliasing (TDT)
+           or else Effective_Universal_Aliasing (SDT)
+         then
+            return OK;
 
-         begin
-            --  If the the target is either the same or a subtype of the
-            --  source, we have nothing to do. This can happen when we
-            --  have two access types to the same underlying type or in
-            --  some subtype cases. Likewise if the target has been marked
-            --  for universal aliasing.
-
-            if Is_Subtype_For_Aliasing (TDT, SDT)
-              or else Universal_Aliasing_Including_Bases (TDT)
-            then
-               return OK;
-
-            --  The most efficient way of dealing with this if the
-            --  target is an access type is to set No_Strict_Aliasing on
-            --  that type because that will only affect references to the
-            --  designated type via that access type. The front end has
-            --  already done that for us in the cases where it can be done
-            --  and we've checked for that above.
+            --  The most efficient way of dealing with this if the target is
+            --  an access type is to set No_Strict_Aliasing on that type
+            --  because that will only affect references to the designated
+            --  type via that access type. The front end has already done that
+            --  for us in the cases where it can be done and we've checked for
+            --  that above.
             --
             --  The next best option is to make a table entry. However, we
             --  can't do that if this UC is in a body and one of the types
             --  isn't in the same compilation unit.
 
-            elsif Nkind (Unit (Enclosing_Comp_Unit_Node (N)))
-                    in N_Package_Body | N_Subprogram_Body
-              and then (not OK_Unit (N, SDT) or else not OK_Unit (N, TDT))
-            then
-               --  If the target type is in the same unit (meaning that the
-               --  source type isn't), we can still make this work by
-               --  setting Universal_Aliasing on the target if it's not
-               --  an access type.
+         elsif Nkind (Unit (Enclosing_Comp_Unit_Node (N)))
+           in N_Package_Body | N_Subprogram_Body
+           and then (not OK_Unit (N, SDT) or else not OK_Unit (N, TDT))
+         then
+            --  If the target type is in the same unit (meaning that the
+            --  source type isn't), we can still make this work by
+            --  setting Universal_Aliasing on the target if it's not
+            --  an access type.
 
-               if OK_Unit (N, TDT) and then not Is_Data_Access_Type (TTE) then
-                  Set_Universal_Aliasing (TDT, True);
-                  return OK;
-
-               --  Otherwise, issue a warning that there may be an issue.
-               --  But if we aren't optimizing, there's actually no problem.
-
-               elsif Code_Gen_Level /= Code_Gen_Level_None
-                 and then not Is_Unconstrained_Array (TDT)
-               then
-                  Error_Msg_NE
-                    ("??possible aliasing problem for type&", N, TTE);
-                  Error_Msg_N
-                    ("\\??use -fno-strict-aliasing switch for references", N);
-                  Error_Msg_NE
-                    ("\\??or use `pragma No_Strict_Aliasing (&);`", N, TTE);
-               end if;
+            if OK_Unit (N, TDT) and then not Is_Data_Access_Type (TTE) then
+               Set_Universal_Aliasing (TDT, True);
+               return OK;
+            else
+               Valid := False;
             end if;
+         end if;
 
+         --  If this is valid, try to make the table entry
+
+         if Valid then
             Add_To_UC (SDT, TDT, Valid);
-         end;
+         end if;
+
+         --  If it's not valid or we can't make the table entry,
+         --  write warnings.
+
+         if not Valid then
+            Error_Msg_NE
+              ("??possible aliasing problem for type&", N, TTE);
+            Error_Msg_N
+              ("\\??use -fno-strict-aliasing switch for references", N);
+
+            if not Is_Unconstrained_Array (TDT) then
+               Error_Msg_NE
+                 ("\\??or use `pragma No_Strict_Aliasing (&);`", N, TTE);
+            end if;
+         end if;
 
          return OK;
       end Check_For_UC;
@@ -553,7 +568,7 @@ package body GNATLLVM.Aliasing is
          end if;
       end loop;
 
-      return Empty_UC_Group_Idx;
+      return No_UC_Group_Idx;
    end Find_UC_Group;
 
    ---------------------
@@ -582,7 +597,7 @@ package body GNATLLVM.Aliasing is
       if Is_Double_Reference (V) then
          Set_TBAA_Type (V, Create_TBAA_Scalar_Type_Node
                           (Get_TBAA_Name (Unique, GT => GT, Suffix => "#DR"),
-                           To_Bytes (Get_Type_Size (Type_Of (V))), TBAA_Root));
+                           Get_Type_Size_In_Bytes (Type_Of (V)), TBAA_Root));
 
       --  If this is a Reference, we set it to GT's TBAA type tag
 
@@ -629,8 +644,10 @@ package body GNATLLVM.Aliasing is
    procedure Initialize_TBAA_If_Changed
      (V : in out GL_Value; Old_V : GL_Value) is
    begin
-      if Related_Type (V) /= Related_Type (Old_V)
-        or else Relationship (V) /= Relationship (Old_V)
+      if Is_Reference (V)
+        and then (Related_Type (V) /= Related_Type (Old_V)
+                  or else Relationship (V) /= Relationship (Old_V)
+                  or else Relationship (V) = Reference_To_Unknown)
       then
          Initialize_TBAA (V);
       end if;
@@ -1036,7 +1053,7 @@ package body GNATLLVM.Aliasing is
       --  TBAA tag.
 
       if No_Strict_Aliasing_Flag or else Ekind (E_TE) = E_Void
-        or else Universal_Aliasing_Including_Bases (TE)
+        or else Effective_Universal_Aliasing (TE)
       then
          return No_Metadata_T;
 
@@ -1180,7 +1197,7 @@ package body GNATLLVM.Aliasing is
          declare
             TBAAs   : constant Metadata_Array (1 .. 1) := (1 => Prim_TBAA);
             Sizes   : constant ULL_Array (1 .. 1)      :=
-              (1 => To_Bytes (Get_Type_Size (Type_Of (Prim_GT))));
+              (1 => Get_Type_Size_In_Bytes (Type_Of (Prim_GT)));
             Offsets : constant ULL_Array (1 .. 1)      := (1 => 0);
 
          begin
@@ -1195,7 +1212,7 @@ package body GNATLLVM.Aliasing is
       elsif Is_Int_Alt_GL_Type (GT) or else Is_Biased_GL_Type (GT) then
          return Create_TBAA_Scalar_Type_Node
            (Get_TBAA_Name (Kind, GT => GT, TE => TE),
-            To_Bytes (Get_Type_Size (Type_Of (GT))), Our_Parent);
+            Get_Type_Size_In_Bytes (Type_Of (GT)), Our_Parent);
 
       --  We don't support any other cases for now
 
@@ -1257,7 +1274,6 @@ package body GNATLLVM.Aliasing is
       Parent : Metadata_T) return Metadata_T
    is
       GT   : constant GL_Type  := Primitive_GL_Type (TE);
-      Size : constant ULL      := Get_Type_Size (Type_Of (GT));
 
    begin
       --  ??? We don't make a TBAA type tag for access subprogram types.
@@ -1267,7 +1283,8 @@ package body GNATLLVM.Aliasing is
          return No_Metadata_T;
       else
          return Create_TBAA_Scalar_Type_Node
-           (Get_TBAA_Name (Kind, TE => TE), To_Bytes (Size), Parent);
+           (Get_TBAA_Name (Kind, TE => TE),
+            Get_Type_Size_In_Bytes (Type_Of (GT)), Parent);
       end if;
 
    end Create_TBAA_For_Elementary_Type;
@@ -1305,7 +1322,7 @@ package body GNATLLVM.Aliasing is
 
          begin
             Offsets (J) := SF.Offset;
-            Sizes   (J) := To_Bytes (Get_Type_Size (SF.MD));
+            Sizes   (J) := Get_Type_Size_In_Bytes (SF.MD);
 
             --  If there's no GT for the field, this is a field used to
             --  store bitfields. So we make a unique scalar TBAA type
@@ -1331,7 +1348,7 @@ package body GNATLLVM.Aliasing is
 
       return Create_TBAA_Struct_Type_Node
         (Get_TBAA_Name (Kind, TE => TE),
-         +To_Bytes (Get_Type_Size (Primitive_GL_Type (TE))), Parent, Offsets,
+         Get_Type_Size_In_Bytes (Primitive_GL_Type (TE)), Parent, Offsets,
          Sizes, TBAAs);
 
    end Create_TBAA_For_Record_Type;
@@ -1386,8 +1403,7 @@ package body GNATLLVM.Aliasing is
                declare
                   Dim_GT : constant GL_Type := Array_Index_GT (A_TE, Dim);
                   Dim_T  : constant Type_T  := +Type_Of (Dim_GT);
-                  Size   : constant ULL     :=
-                    To_Bytes (Get_Type_Size (Dim_T));
+                  Size   : constant ULL     := Get_Type_Size_In_Bytes (Dim_T);
                   FLB    : constant Boolean := Array_Index_Has_FLB (A_TE, Dim);
 
                begin
@@ -1416,7 +1432,7 @@ package body GNATLLVM.Aliasing is
                TI.Bounds :=
                  Create_TBAA_Struct_Type_Node
                  (Get_TBAA_Name (Unique, TE => TE, Suffix => "#BND"),
-                  To_Bytes (Get_Type_Size (Bound_MD)), TBAA_Root, Offsets,
+                  Get_Type_Size_In_Bytes (Bound_MD), TBAA_Root, Offsets,
                   Sizes, TBAAs);
             end if;
          end if;
@@ -1463,7 +1479,7 @@ package body GNATLLVM.Aliasing is
             BD_MD       : constant MD_Type        :=
               Type_For_Relationship (GT, Bounds_And_Data);
             Size        : constant ULL            :=
-              To_Bytes (Get_Type_Size (BD_MD));
+              Get_Type_Size_In_Bytes (BD_MD);
             Align       : constant ULL            :=
               ULL (To_Bytes (Get_Array_Type_Alignment (TE)));
             Align_BS    : constant ULL            :=
@@ -1499,7 +1515,7 @@ package body GNATLLVM.Aliasing is
       Parent : Metadata_T) return Metadata_T
    is
       C_GT   : constant GL_Type         := Full_Component_GL_Type (TE);
-      C_Size : constant ULL             := +To_Bytes (Get_Type_Size (C_GT));
+      C_Size : constant ULL             := Get_Type_Size_In_Bytes (C_GT);
       GT     : constant GL_Type         := Primitive_GL_Type (TE);
       BT     : constant E_Array_Type_Id := Base_Type_For_Aliasing (TE);
       Tidx   : constant TBAA_Info_Id    := TBAA_Data_For_Array_Type (BT);
@@ -1520,7 +1536,7 @@ package body GNATLLVM.Aliasing is
       --  so set up to make a structure type tag for this array.
 
       declare
-         Size      : constant ULL     := +To_Bytes (Get_Type_Size (GT));
+         Size      : constant ULL     := Get_Type_Size_In_Bytes (GT);
          Elmts     : constant Nat     := Nat (Size / C_Size);
          Offset    : ULL              := 0;
          Offsets   : ULL_Array (1 .. Elmts);
@@ -1593,7 +1609,7 @@ package body GNATLLVM.Aliasing is
         (if   Is_Data (V) then Full_Designated_GL_Type (V)
          else Related_Type (V));
       Size_In_Bytes : constant ULL     :=
-        To_Bytes (Get_Type_Size (Element_Type_Of (V)));
+        Get_Type_Size_In_Bytes (Element_Type_Of (V));
       Offset        : ULL              := TBAA_Offset  (V);
       Base_Type     : Metadata_T       := TBAA_Type    (V);
       Access_Type   : Metadata_T;

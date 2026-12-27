@@ -17,8 +17,9 @@
 
 with Ada.Unchecked_Deallocation;
 
-with Nlists; use Nlists;
-with Snames; use Snames;
+with Nlists;   use Nlists;
+with Sem_Eval; use Sem_Eval;
+with Snames;   use Snames;
 
 with GNATLLVM.Aliasing;      use GNATLLVM.Aliasing;
 with GNATLLVM.Arrays.Create; use GNATLLVM.Arrays.Create;
@@ -83,8 +84,16 @@ package body GNATLLVM.Arrays is
    --  alignment of the indices, which we don't want to bother doing here.
 
    function To_Result (V : GL_Value) return GL_Value is (V);
-   function To_Result (V : GL_Value) return IDS      is ((False, V));
-   function To_Result (V : GL_Value) return BA_Data  is ((False, V, No_Uint));
+
+   function To_Result (V : GL_Value) return IDS is
+     ((if Is_A_Constant_Int (V) then (False, V) else Var_IDS))
+     with Pre => Is_Constant (V), Post => Present (To_Result'Result);
+
+   function To_Result (V : GL_Value) return BA_Data is
+     (if   Is_A_Constant_Int (V)
+      then (False, Related_Type (V), UI_From_GL_Value (V), No_Uint)
+      else No_BA)
+     with Pre => Is_Constant (V);
 
    --  We put the routines used to compute sizes into a generic so that we
    --  can instantiate them using various types of sizing. The most common
@@ -98,6 +107,8 @@ package body GNATLLVM.Arrays is
       with function Size_Const_Int
         (C : ULL; Sign_Extend : Boolean := False) return Result;
       with function Const_Int (GT : GL_Type; C : Uint) return Result;
+      with function Is_Const_0 (V : Result) return Boolean;
+      with function Is_Const_1 (V : Result) return Boolean;
       with function Get_Type_Size
         (GT          : GL_Type;
          V           : GL_Value := No_GL_Value;
@@ -146,8 +157,7 @@ package body GNATLLVM.Arrays is
       function Present (V : Result) return Boolean is (V /= No_Result);
 
       function Bounds_To_Length
-        (In_Low, In_High : Result;
-         Not_Superflat   : Boolean := False) return Result;
+        (Low, High : Result; Not_Superflat : Boolean := False) return Result;
 
       function Emit_Expr_For_Minmax
         (N : N_Subexpr_Id; Is_Low : Boolean) return Result;
@@ -164,7 +174,8 @@ package body GNATLLVM.Arrays is
         (TE       : Array_Kind_Id;
          Dim      : Nat;
          V        : GL_Value;
-         Max_Size : Boolean := False) return Result;
+         Max_Size : Boolean := False;
+         For_Orig : Boolean := False) return Result;
 
       function Get_Array_Elements
         (V        : GL_Value;
@@ -213,48 +224,156 @@ package body GNATLLVM.Arrays is
       ----------------------
 
       function Bounds_To_Length
-        (In_Low, In_High : Result;
-         Not_Superflat   : Boolean := False) return Result
+        (Low, High : Result; Not_Superflat : Boolean := False) return Result
       is
-         In_GT    : constant GL_Type         := Related_Type (In_Low);
-         Comp_GT  : constant GL_Type         :=
-           Wider_GL_Type (Base_GL_Type (In_GT));
-         Wide_GT  : constant GL_Type         := Wider_GL_Type (Comp_GT, True);
-         Low      : constant Result          := Convert (In_Low, Comp_GT);
-         High     : constant Result          := Convert (In_High, Comp_GT);
-         Const_0  : constant Result          := Const_Int (Comp_GT, Uint_0);
-         Const_1  : constant Result          := Const_Int (Comp_GT, Uint_1);
-         Wide_0   : constant Result          := Const_Int (Wide_GT, Uint_0);
-         Wide_1   : constant Result          := Const_Int (Wide_GT, Uint_1);
-         Cmp_Kind : constant Int_Predicate_T :=
-           (if Is_Unsigned_Type (Comp_GT) then Int_UGT else Int_SGT);
-         Res       : Result;
+         GT         : constant GL_Type         := Related_Type (Low);
+         Base_GT    : constant GL_Type         := Base_GL_Type (GT);
+         Is_Uns     : constant Boolean         := Is_Unsigned_Type (GT);
+         Is_Uns_BT  : constant Boolean         := Is_Unsigned_Type (Base_GT);
+         No_Compare : Boolean                  := Not_Superflat;
+         Comp_GT    : GL_Type;
+         Res        : Result;
 
       begin
-         --  If the low bound is 1, then this is either the max of zero and the
-         --  high bound or the high bound if this is known not to be superflat.
+         --  This is conceptually an easy compution. The length of an array
+         --  is High - Low + 1. However, in Ada, an array can be
+         --  "superflat", meaning that its computed length is less than
+         --  zero, in which case the effective length, the one we return
+         --  here, should be zero.  So the full computation is
+         --
+         --     Max (0, High - Low + 1).
+         --
+         --  A more efficient way of computing that is
+         --
+         --     (if High < Low then 0 else High - Low + 1)
+         --
+         --  The tricky aspects of this are efficiency and overflow. We
+         --  want to avoid the comparison, if possible, and also want to
+         --  avoid doing computions that are wider than a word if possible.
+         --
+         --  But overflow is a real concern here. High + 1 can overflow not
+         --  just in the type of the index, but in its base type and in an
+         --  unsigned type the same width as the base type. High - Low can
+         --  overflow in the the type and base type, but can only overflow
+         --  on the negative side in the unsigned version of the base type.
 
-         if Low = Const_1 then
-            Res := (if   Not_Superflat then High
-                    else Build_Max (High, Const_0));
+         --  If the low bound is 1, this is either the max of zero and the
+         --  high bound or just the high bound if this is known not to be
+         --  superflat.
 
-         --  Otherwise, it's zero if this is flat or superflat and High -
-         --  Low + 1 otherwise.
+         if Is_Const_1 (Low) then
+            return (if   Not_Superflat or else Is_Uns then High
+                    else Build_Max (High, Const_Int (GT, Uint_0)));
+
+         --  If the low bound is 0, it's not quite as simple, but still
+         --  simpler than the general case. In this case, we have to add
+         --  one to High and the result is that or zero.
+
+         elsif Is_Const_0 (Low) then
+
+            --  High + 1 may overflow in the index base type, but can't
+            --  overflow in a wider type. If the base type is signed, the
+            --  unsigned version of the type can't overflow in the positive
+            --  direction. If the array is superflat, it can be a negative
+            --  number, which is an overflow of an unsigned type, but in
+            --  that case we aren't going to use the value, so we don't
+            --  care. If we know it's not superflat, we aren't going to
+            --  test, so we do want overflow suppressed because the
+            --  conversion of -1 to unsigned and the addition will overflow
+            --  (but will be the correct value on 2's complement machines).
+
+            if not Is_Uns_BT then
+
+               Comp_GT := Unsigned_GL_Type (GT);
+               Comp_GT := (if   Not_Superflat then Comp_GT
+                           else Make_GT_Alternative (Comp_GT,
+                                                     Check_Overflow => True));
+
+            else
+               --  In the case of an unsigned base type, check if the high
+               --  bound of theindex subtype is known to be different from
+               --  the high bond of the index type. In that case, an
+               --  addition of one can't overflow, so we can use the index
+               --  base type. Otherwise, use a wider type (we could do this
+               --  test above, but we wouldn't gain anything significant).
+               --  In either case, we don't need to do the compare.
+
+               Comp_GT := (if   Compile_Time_Known_Value (Type_High_Bound (GT))
+                                and then Compile_Time_Known_Value
+                                           (Type_High_Bound (Base_GT))
+                                and then Expr_Value (Type_High_Bound (GT)) /=
+                                         Expr_Value (Type_High_Bound (Base_GT))
+                           then GT else Wider_GL_Type (Base_GT));
+               No_Compare := True;
+            end if;
+
+            Res := Convert (High, Comp_GT) + Const_Int (Comp_GT, Uint_1);
 
          else
-            --  We have to be careful here. If [Low, High] is the entire
-            --  range of Comp_GT, adding one to their difference will
-            --  overflow. But we need to be sure to do that subtraction
-            --  in Comp_GT in case of signedness differences.
+            --  Otherwise, we have the general case. We first compute
+            --  High - Low.
+            --
+            --  If the index subtype is unsigned, the result can't
+            --  overflow in the positive direction. It can overflow in the
+            --  negative direction, but only in the superflat case where
+            --  the result won't be used. So we can use the index base type.
+            --
+            --  If the index type is signed, this can overflow in the
+            --  signed type. It will not overflow in the positive
+            --  direction in the unsigned version of the base type and
+            --  will only overflow in the negative direction in the
+            --  superflat case when it's not used. The conversion to the
+            --  unsigned type can overflow if one or both bounds are
+            --  negative and the addition can appear to overflow in that
+            --  case. We ignore those overflows because the subtraction
+            --  will produce the correct result when the result is
+            --  positive. However, if we're not going to be doing the
+            --  comparison, we must avoid the negative overflow of the
+            --  unsigned type, so we have to use a wider type.
 
-            Res := Convert (High - Low, Wide_GT) + Wide_1;
+            Comp_GT :=
+              (if   Is_Uns then Base_GT
+               else (if   No_Compare then Wider_GL_Type (Base_GT)
+                     else Unsigned_GL_Type (Base_GT)));
+            Res     := Convert (High, Comp_GT) - Convert (Low, Comp_GT);
 
-            if not Not_Superflat then
-               Res := Build_Select
-                 (C_If   => I_Cmp (Cmp_Kind, Low, High, "is.empty"),
-                  C_Then => Wide_0, C_Else => Res);
-            end if;
+            --  We can have a signed type here if the index type is
+            --  unsigned but the index base type is signed. In that case,
+            --  the addition of one won't overflow in the unsigned version
+            --  of that type. Otherwise, we need to use a wider type.
+            --  But take into account the above case where we've already
+            --  widened the type. But if we're not doing a comparison,
+            --  we can't switch to an unsigned type.
+
+            Comp_GT := (if    Is_Unsigned_Type (Comp_GT)
+                        then  Wider_GL_Type (Comp_GT)
+                        elsif Is_Uns and then No_Compare then Comp_GT
+                        elsif not No_Compare then Unsigned_GL_Type (Comp_GT)
+                        else Wider_GL_Type (Comp_GT));
+
+            --  We need to be sure we check for overflow here
+
+            Comp_GT := Make_GT_Alternative (Comp_GT, Check_Overflow => True);
+            Res     := Convert (Res, Comp_GT) + Const_Int (Comp_GT, Uint_1);
          end if;
+
+         --  Unless we know we don't have to compare the bounds to check
+         --  for superflat, either because we've determined that above or
+         --  we know the array can't be superflat, do the compare. Note
+         --  that we have to do the compare in the base type because the
+         --  bounds don't have to be in range of the index type if it's a
+         --  null range.
+
+         if not No_Compare then
+            Res := Build_Select
+              (C_If   =>
+                 I_Cmp ((if Is_Uns_BT then Int_UGT else Int_SGT),
+                        Convert (Low, Base_GT), Convert (High, Base_GT)),
+               C_Then => Const_Int (Related_Type (Res), Uint_0),
+               C_Else => Res);
+         end if;
+
+         --  We're finally done
 
          return Res;
       end Bounds_To_Length;
@@ -505,12 +624,15 @@ package body GNATLLVM.Arrays is
         (TE       : Array_Kind_Id;
          Dim      : Nat;
          V        : GL_Value;
-         Max_Size : Boolean := False) return Result
+         Max_Size : Boolean := False;
+         For_Orig : Boolean := False) return Result
       is
          Low_Bound  : constant Result :=
-           Get_Array_Bound (Default_GL_Type (TE), Dim, True,  V, Max_Size);
+           Get_Array_Bound (Default_GL_Type (TE), Dim, True,  V, Max_Size,
+                           For_Orig => For_Orig);
          High_Bound : constant Result :=
-           Get_Array_Bound (Default_GL_Type (TE), Dim, False, V, Max_Size);
+           Get_Array_Bound (Default_GL_Type (TE), Dim, False, V, Max_Size,
+                           For_Orig => For_Orig);
 
       begin
          --  The length of an array that has the maximum range of its type
@@ -559,8 +681,7 @@ package body GNATLLVM.Arrays is
            Get_Array_Elements (V, TE, Max_Size);
 
       begin
-         return Convert (Comp_Size, Size_GL_Type) *
-           Convert (Num_Elements, Size_GL_Type);
+         return Comp_Size * Convert (Num_Elements, Related_Type (Comp_Size));
       end Get_Array_Type_Size;
 
    end Size;
@@ -571,8 +692,10 @@ package body GNATLLVM.Arrays is
    package LLVM_Size is
       new Size (Result             => GL_Value,
                 No_Result          => No_GL_Value,
-                Size_Const_Int     => Size_Const_Int,
+                Size_Const_Int     => Bitsize_Const_Int,
                 Const_Int          => Const_Int,
+                Is_Const_0         => Is_Const_0,
+                Is_Const_1         => Is_Const_1,
                 Get_Type_Size      => Get_Type_Size,
                 I_Cmp              => I_Cmp,
                 "+"                => "+",
@@ -594,8 +717,7 @@ package body GNATLLVM.Arrays is
                 To_Result          => To_Result);
 
    function Bounds_To_Length
-     (In_Low, In_High : GL_Value;
-      Not_Superflat   : Boolean := False) return GL_Value
+     (Low, High : GL_Value; Not_Superflat : Boolean := False) return GL_Value
      renames LLVM_Size.Bounds_To_Length;
 
    function Emit_Expr_For_Minmax
@@ -615,7 +737,8 @@ package body GNATLLVM.Arrays is
      (TE       : Array_Kind_Id;
       Dim      : Nat;
       V        : GL_Value;
-      Max_Size : Boolean := False) return GL_Value
+      Max_Size : Boolean := False;
+      For_Orig : Boolean := False) return GL_Value
      renames LLVM_Size.Get_Array_Length;
 
    function Get_Array_Elements
@@ -630,6 +753,39 @@ package body GNATLLVM.Arrays is
       Max_Size : Boolean := False) return GL_Value
      renames LLVM_Size.Get_Array_Type_Size;
 
+   package LLVM_Size_In_Bytes is
+      new Size (Result             => GL_Value,
+                No_Result          => No_GL_Value,
+                Size_Const_Int     => Size_Const_Int,
+                Const_Int          => Const_Int,
+                Is_Const_0         => Is_Const_0,
+                Is_Const_1         => Is_Const_1,
+                Get_Type_Size      => Get_Type_Size_In_Bytes,
+                I_Cmp              => I_Cmp,
+                "+"                => "+",
+                "-"                => "-",
+                "*"                => "*",
+                "/"                => "/",
+                Neg                => Neg,
+                S_Div              => S_Div,
+                Build_Select       => Build_Select,
+                Build_Min          => Build_Min,
+                Build_Max          => Build_Max,
+                Extract_Value      => Extract_Value,
+                Convert            => Convert,
+                Emit_Expr          => Emit_Safe_Expr,
+                Emit_Convert_Value => Emit_Convert_Value,
+                Overflowed         => Overflowed,
+                Related_Type       => Related_Type,
+                Undef              => Get_Undef,
+                To_Result          => To_Result);
+
+   function Get_Array_Type_Size_In_Bytes
+     (TE       : Array_Kind_Id;
+      V        : GL_Value;
+      Max_Size : Boolean := False) return GL_Value
+     renames LLVM_Size_In_Bytes.Get_Array_Type_Size;
+
    --  Here we instantiate the size routines with functions that compute
    --  whether a size is dynamic or not and make those visible to clients.
 
@@ -638,6 +794,8 @@ package body GNATLLVM.Arrays is
                 No_Result          => No_IDS,
                 Size_Const_Int     => Const,
                 Const_Int          => Const_Int,
+                Is_Const_0         => Is_Const_0,
+                Is_Const_1         => Is_Const_1,
                 Get_Type_Size      => Get_Type_Size,
                 "+"                => "+",
                 "-"                => "-",
@@ -672,6 +830,8 @@ package body GNATLLVM.Arrays is
                 No_Result          => No_BA,
                 Size_Const_Int     => Const,
                 Const_Int          => Const_Int,
+                Is_Const_0         => Is_Const_0,
+                Is_Const_1         => Is_Const_1,
                 Get_Type_Size      => Get_Type_Size,
                 "+"                => "+",
                 "-"                => "-",
@@ -699,8 +859,7 @@ package body GNATLLVM.Arrays is
      renames BA_Size.Get_Array_Type_Size;
 
    function Bounds_To_Length
-     (In_Low, In_High : BA_Data;
-      Not_Superflat   : Boolean := False) return BA_Data
+     (Low, High : BA_Data; Not_Superflat : Boolean := False) return BA_Data
      renames BA_Size.Bounds_To_Length;
 
    -------------------------
@@ -807,9 +966,23 @@ package body GNATLLVM.Arrays is
    function Get_Bound_Size (GT : Array_Or_PAT_GL_Type) return GL_Value is
       MD : constant MD_Type := Create_Array_Bounds_Type (GT);
    begin
-      return Align_To (Get_Type_Size (+MD), Get_Type_Alignment (MD),
+      return Align_To (Get_Type_Size (MD), Get_Type_Alignment (MD),
                        Get_Type_Alignment (GT));
    end Get_Bound_Size;
+
+   -----------------------------
+   -- Get_Bound_Size_In_Bytes --
+   -----------------------------
+
+   function Get_Bound_Size_In_Bytes
+     (GT : Array_Or_PAT_GL_Type) return GL_Value
+   is
+      MD : constant MD_Type := Create_Array_Bounds_Type (GT);
+   begin
+      return Align_To_In_Bytes (Get_Type_Size_In_Bytes (MD),
+                                Get_Type_Alignment_In_Bytes (MD),
+                                Get_Type_Alignment_In_Bytes (GT));
+   end Get_Bound_Size_In_Bytes;
 
    -------------------------
    -- Get_Bound_Alignment --
@@ -999,7 +1172,7 @@ package body GNATLLVM.Arrays is
 
    procedure Emit_Single_Aggregate (LValue : GL_Value; N : N_Subexpr_Id) is
       GT    : constant Array_GL_Type := Primitive_GL_Type (Full_GL_Type (N));
-      Size  : constant GL_Value      := To_Bytes (Get_Type_Size (GT));
+      Size  : constant GL_Value      := Get_Type_Size_In_Bytes (GT);
       E     : N_Subexpr_Id           :=
         Expression (First (Component_Associations (N)));
       Value : GL_Value;
@@ -1032,10 +1205,8 @@ package body GNATLLVM.Arrays is
          Value := Emit_Convert_Value (E, SSI_GL_Type);
       end if;
 
-      Build_MemSet (Pointer_Cast (Get (To_Primitive (LValue, No_Copy => True),
-                                       Reference),
-                                  A_Char_GL_Type),
-                    Value, Size, To_Bytes (Get_Type_Alignment (GT)),
+      Build_MemSet (Get (To_Primitive (LValue, No_Copy => True), Reference),
+                    Value, Size, Get_Type_Alignment_In_Bytes (GT),
                     Is_Volatile (LValue),
                     TBAA => Compute_TBAA_Access (LValue, No_GL_Value, Size));
    end Emit_Single_Aggregate;
@@ -1317,13 +1488,12 @@ package body GNATLLVM.Arrays is
       --  Size_Type, we must find a wider type to use. We use the first,
       --  which will be the narrowest.
 
-      if Get_Scalar_Bit_Size (Our_GT) >= Get_Scalar_Bit_Size (Size_GL_Type)
-      then
+      if Get_Scalar_Size (Our_GT) >= Get_Scalar_Size (Size_GL_Type) then
          return Our_GT;
       end if;
 
       for GT of Int_Types loop
-         if Get_Scalar_Bit_Size (GT) >= Get_Scalar_Bit_Size (Our_GT) * 2 then
+         if Get_Scalar_Size (GT) >= Get_Scalar_Size (Our_GT) * 2 then
             return GT;
          end if;
       end loop;
@@ -1419,13 +1589,12 @@ package body GNATLLVM.Arrays is
         Full_Component_GL_Type (GT);
       Comp_Unc  : constant Boolean  := Is_Unconstrained_Record (Comp_GT);
       Comp_Size : constant GL_Value :=
-        Get_Type_Size (Comp_GT, Max_Size => Comp_Unc);
+        Get_Type_Size_In_Bytes (Comp_GT, Max_Size => Comp_Unc);
       Unit_Size : constant GL_Value :=
         (if   Has_Aliased_Components (GT)
-         then Build_Max (Comp_Size, Size_Const_Int (UBPU)) else Comp_Size);
+         then Build_Max (Comp_Size, Size_Const_Int (1)) else Comp_Size);
       Unit_Mult : constant GL_Value :=
-        (if   Use_Comp then Size_Const_Int (1)
-         else To_Bytes (Unit_Size));
+        (if Use_Comp then Size_Const_Int (1) else Unit_Size);
       Index     : GL_Value          := To_Size_Type (Idxs (1));
       Dim       : Int               := (if Fortran then N_Dim - 2 else 1);
 
@@ -1520,7 +1689,7 @@ package body GNATLLVM.Arrays is
       begin
          Result := GEP (Unit_GT, Data,
                         (1 => Compute_Index_Offset (Idxs, GT, Use_Comp, V)));
-         Result := Ptr_To_Ref (Result, Comp_GT);
+         Result := G_Is_Ref (Result, Comp_GT);
 
          --  Set the attributes of the result. However, the above will have
          --  set incorrect TBAA values, so clear them out first.
@@ -1576,10 +1745,9 @@ package body GNATLLVM.Arrays is
       --  the size.
 
       elsif not Is_Nonnative_Type (Arr_GT) then
-         Result := Ptr_To_Ref (GEP (GT, Array_Data,
-                                    (1 => Size_Const_Null, 2 => Index_Shift),
-                                    "arr.lvalue"),
-                               GT);
+         Result := G_Is_Ref (GEP (GT, Array_Data,
+                                  (1 => Size_Const_Null, 2 => Index_Shift)),
+                             GT);
          Adjust_Array_Component_Alignment (Result, V, Comp_GT);
          Initialize_TBAA (Result);
          return Result;
@@ -1591,16 +1759,16 @@ package body GNATLLVM.Arrays is
          Unit_GT   : constant GL_Type  :=
            (if Use_Comp then Comp_GT else SSI_GL_Type);
          Data      : constant GL_Value :=
-           Get (Ptr_To_Ref (Array_Data, Unit_GT), Reference);
+           Get (G_Is_Ref (Array_Data, Unit_GT), Reference);
          Unit_Mult : constant GL_Value :=
            (if   Use_Comp then Size_Const_Int (1)
-            else To_Bytes (Get_Type_Size (Comp_GT, Max_Size => Comp_Unc)));
+            else Get_Type_Size_In_Bytes (Comp_GT, Max_Size => Comp_Unc));
          Index     : constant GL_Value :=
            To_Size_Type (Index_Shift) * Unit_Mult;
 
       begin
-         Result := Ptr_To_Ref (GEP (Arr_GT, Data,
-                                    (1 => Index), "arr.lvalue"), GT);
+         Result := G_Is_Ref (GEP (Arr_GT, Data,
+                                  (1 => Index), "arr.lvalue"), GT);
          Adjust_Array_Component_Alignment (Result, Data, Comp_GT);
          Initialize_TBAA (Result);
          return Result;

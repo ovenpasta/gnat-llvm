@@ -1,11 +1,10 @@
 #! /bin/bash
 set -u
 
-# Usage: check_for_llvm_api.sh "path/to/llvm-config"
+# Usage: check_for_llvm_apis.sh "path/to/llvm-config" "LLVM C++ flags"
 
 llvm_config="$1"
-
-cxxflags=$($llvm_config --cxxflags)
+cxxflags="$2"
 ldflags=$($llvm_config  --libs all --ldflags --system-libs)
 
 # The output defines.
@@ -21,6 +20,7 @@ api_test() {
     cat <<EOF > $filename
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DebugInfo.h"
+#include "llvm/Target/TargetOptions.h"
 using namespace llvm;
 $program
 EOF
@@ -100,14 +100,23 @@ api_test HAVE_MULTI_MEMBER_VARIANT "void call(DIBuilder *b) { b->createVariantMe
 api_test HAVE_SUBRANGE_TYPE_EXTENSION "DIDerivedType *call(DISubrangeType::BoundType bound) { return bound.dyn_cast<DIDerivedType *>(); }" &
 
 # Test whether DIExpression can handle DW_OP_rot, DW_OP_neg, and
-# DW_OP_ops.  A single test is sufficient because these all landed in
+# DW_OP_abs.  A single test is sufficient because these all landed in
 # the same patch.
 ll_test HAVE_DW_EXPRESSION_EXTENSIONS '!named = !{!DIExpression(DW_OP_push_object_address, DW_OP_lit0, DW_OP_lit0, DW_OP_neg, DW_OP_abs, DW_OP_rot, DW_OP_rot, DW_OP_rot, DW_OP_plus, DW_OP_plus)}' &
 
 # Check that createBasicType will accept an empty name.  Note that
 # this can't be checked via a '.ll' file, as LLVM accepted nameless
 # types made that way.
-call_test HAVE_NAMELESS_BASIC_TYPE 'builder.createBasicType("", 32, dwarf::DW_ATE_unsigned, DINode::FlagZero);'
+call_test HAVE_NAMELESS_BASIC_TYPE 'builder.createBasicType("", 32, dwarf::DW_ATE_unsigned, DINode::FlagZero);' &
+
+# Test whether DIVariableExpression type exists.
+api_test HAVE_DIVARIABLEEXPRESSION "DIVariableExpression *global;" &
+
+# Test whether DIBuilder can create a basic type with a scope.
+api_test HAVE_BASIC_TYPE_SCOPE 'MDNode *named(DIBuilder *builder) { return builder->createBasicType("", (DIFile *)nullptr, 0, (DIScope *) nullptr, 32, dwarf::DW_ATE_unsigned, DINode::FlagZero); }' &
+
+# Test whether TargetOptions has a field EmitCallGraphSection.
+api_test HAVE_EMIT_CALL_GRAPH_SECTION "void set(TargetOptions &Opt) { Opt.EmitCallGraphSection = 1; }" &
 
 wait
 

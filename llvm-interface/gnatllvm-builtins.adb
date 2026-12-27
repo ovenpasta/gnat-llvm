@@ -28,6 +28,7 @@ with GNATLLVM.Compile;      use GNATLLVM.Compile;
 with GNATLLVM.Conditionals; use GNATLLVM.Conditionals;
 with GNATLLVM.Conversions;  use GNATLLVM.Conversions;
 with GNATLLVM.Exprs;        use GNATLLVM.Exprs;
+with GNATLLVM.RISCV_ABI;    use GNATLLVM.RISCV_ABI;
 with GNATLLVM.Types;        use GNATLLVM.Types;
 with GNATLLVM.Subprograms;  use GNATLLVM.Subprograms;
 with GNATLLVM.Utils;        use GNATLLVM.Utils;
@@ -319,40 +320,35 @@ package body GNATLLVM.Builtins is
       In_Bytes : Boolean;
       GT       : GL_Type) return Boolean
    is
-      GT_Size : constant Nat     := Nat (ULL'(Get_Type_Size (Type_Of (GT))));
-      Size    : constant Integer :=
+      GT_Size : constant Nat := Nat (ULL'(Get_Type_Size (Type_Of (GT))));
+      Size    : Integer      :=
         Integer (GT_Size / (if In_Bytes then BPU else 1));
-      Digs    : constant Integer :=
-        (if Size >= 100 then 3 elsif Size >= 10 then 2 else 1);
+      Idx     : Integer      := S'Last;
 
    begin
       --  If the last characeter isn't a digit, then we always match since
       --  this is the generic form.
 
-      if not Is_Digit (S (S'Last)) then
+      if not Is_Digit (S (Idx)) then
          return True;
-
-      --  We don't match if the rest of the string isn't the right length
-      --  and we also don't deal with three-digit sizes.
-
-      elsif S'Length < Digs + 1 or else Digs > 2 then
-         return False;
-
-      --  If there's only one digit, see if it's the right one
-
-      elsif Digs = 1 then
-         return S (S'Last) = Character'Val (Character'Pos ('0') + Size)
-           and then (not In_Bytes or else S (S'Last - 1) = '_');
-
-      --  If there are two digits (the only remaining case), check both
-
-      else
-         return S (S'Last - 1) =
-                  Character'Val (Character'Pos ('0') + Size / 10)
-           and then S (S'Last) = Character'Val
-                                      (Character'Pos ('0') + Size mod 10)
-           and then (not In_Bytes or else S (S'Last - 2) = '_');
       end if;
+
+      --  Match the digits from right to left, leaving room for a prefix
+
+      while Idx > S'First loop
+         if S (Idx) /= Character'Val (Character'Pos ('0') + Size mod 10) then
+            return False;
+         end if;
+
+         Size := Size / 10;
+         Idx  := Idx - 1;
+
+         if Size = 0 then
+            return not In_Bytes or else S (Idx) = '_';
+         end if;
+      end loop;
+
+      return False;
    end Type_Size_Matches_Name;
 
    ------------------
@@ -549,16 +545,10 @@ package body GNATLLVM.Builtins is
          when Atomic_RMW_Bin_Op_U_Dec_Wrap =>
             return Build_Dec_Wrap (Result, Val);
 
-#if LLVM_Version_Major > 19 then
-         when Atomic_RMW_Bin_Op_U_Sub_Cond
-            | Atomic_RMW_Bin_Op_U_Sub_Sat
-            | Atomic_RMW_Bin_Op_F_Maximum
-            | Atomic_RMW_Bin_Op_F_Minimum
-            =>
-            --  ??? We never emit these operations, so for now let's not
+         when others =>
+            --  We never emit these operations, so for now let's not
             --  bother implementing them.
-            return No_GL_Value;
-#end if;
+            raise Program_Error;
       end case;
    end Emit_Fetch_And_Op;
 
@@ -575,8 +565,7 @@ package body GNATLLVM.Builtins is
    begin
       Set_Ordering  (Inst, Order);
       Set_Volatile  (Inst, True);
-      Set_Alignment (Inst,
-                     unsigned (Nat'(To_Bytes (Get_Type_Alignment (GT)))));
+      Set_Alignment (Inst, unsigned (Nat'(Get_Type_Alignment_In_Bytes (GT))));
 
       return G (Inst, GT, Type_Of (GT));
    end Emit_Atomic_Load;
@@ -593,8 +582,7 @@ package body GNATLLVM.Builtins is
    begin
       Set_Ordering (Inst, Order);
       Set_Volatile  (Inst, True);
-      Set_Alignment
-        (Inst, unsigned (Nat'(To_Bytes (Get_Type_Alignment (GT)))));
+      Set_Alignment (Inst, unsigned (Nat'(Get_Type_Alignment_In_Bytes (GT))));
    end Emit_Atomic_Store;
 
    --------------------
@@ -1435,6 +1423,11 @@ package body GNATLLVM.Builtins is
             Integer_GL_Type);
 
          if Is_A_Function (Memory_Compare_Fn) then
+            if RISCV_ABI.Applies_To_C then
+               Add_Integer_Extension_Attribute
+                 (+Memory_Compare_Fn, 0, Sign_Extension);
+            end if;
+
             Add_Nocapture_Attribute (Memory_Compare_Fn, 0);
             Add_Nocapture_Attribute (Memory_Compare_Fn, 1);
             Add_Readonly_Attribute  (Memory_Compare_Fn, 0);

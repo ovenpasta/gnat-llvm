@@ -38,6 +38,8 @@ package GNATLLVM.Arrays is
 
    function Get_Bound_Size (GT : Array_Or_PAT_GL_Type) return GL_Value
      with Post => Present (Get_Bound_Size'Result);
+   function Get_Bound_Size_In_Bytes (GT : Array_Or_PAT_GL_Type) return GL_Value
+     with Post => Present (Get_Bound_Size_In_Bytes'Result);
    --  Get the size of the Bounds part of array and data of GT, taking into
    --  account both the size of the bounds and the alignment of the bounds
    --  and GT.
@@ -55,13 +57,13 @@ package GNATLLVM.Arrays is
    --  pointer.
 
    function Bounds_To_Length
-     (In_Low, In_High : GL_Value;
-      Not_Superflat   : Boolean := False) return GL_Value
-     with Pre  => Present (In_Low) and then Present (In_High)
-                  and then Type_T'(+Type_Of (In_Low)) = +Type_Of (In_High);
+     (Low, High : GL_Value; Not_Superflat   : Boolean := False) return GL_Value
+     with Pre  => Present (Low) and then Present (High)
+                  and then Type_T'(+Type_Of (Low)) = +Type_Of (High);
    --  Low and High are bounds of a discrete type. Compute the length of
    --  that type, taking into account the superflat case. The result will
-   --  be in the wider of the input type or Size_Type
+   --  not necessarily be the same type as the inputs. If it's wanted
+   --  in a specific type, it must be converted to that type.
 
    function Get_Bound_Alignment (GT : Array_Or_PAT_GL_Type) return Nat;
    --  Get the alignment of the Bounds part of array and data of GT
@@ -82,7 +84,8 @@ package GNATLLVM.Arrays is
      (TE       : Array_Kind_Id;
       Dim      : Nat;
       V        : GL_Value;
-      Max_Size : Boolean := False) return GL_Value
+      Max_Size : Boolean := False;
+      For_Orig : Boolean := False) return GL_Value
      with Pre  => Dim < Number_Dimensions (TE)
                   and then (Present (V) or else Is_Constrained (TE)
                               or else Max_Size),
@@ -174,6 +177,12 @@ package GNATLLVM.Arrays is
       Max_Size : Boolean := False) return GL_Value
      with Post => Present (Get_Array_Type_Size'Result);
 
+   function Get_Array_Type_Size_In_Bytes
+     (TE       : Array_Kind_Id;
+      V        : GL_Value;
+      Max_Size : Boolean := False) return GL_Value
+     with Post => Present (Get_Array_Type_Size_In_Bytes'Result);
+
    function Get_Array_Type_Size
      (TE       : Array_Kind_Id;
       V        : GL_Value;
@@ -192,6 +201,14 @@ package GNATLLVM.Arrays is
    is
      (Get_Array_Type_Size (TE, V, Max_Size))
      with Post => Present (Get_Unc_Array_Type_Size'Result);
+
+   function Get_Unc_Array_Type_Size_In_Bytes
+     (TE       : Array_Kind_Id;
+      V        : GL_Value;
+      Max_Size : Boolean := False) return GL_Value
+   is
+     (Get_Array_Type_Size_In_Bytes (TE, V, Max_Size))
+     with Post => Present (Get_Unc_Array_Type_Size_In_Bytes'Result);
 
    function Get_Unc_Array_Type_Size
      (Unused_TE       : Array_Kind_Id;
@@ -213,7 +230,7 @@ package GNATLLVM.Arrays is
 
    function Is_Native_Component_GT (GT : GL_Type) return Boolean is
      (not Is_Nonnative_Type (GT) and then not Is_Truncated_GL_Type (GT)
-        and then Get_Type_Size (+Type_Of (GT)) = Get_Type_Size (GT))
+        and then ULL'(Get_Type_Size (Type_Of (GT))) = Get_Type_Size (GT))
      with Pre => Present (GT);
    --  True if this is a component type that we can use natively; i.e.
    --  without making the array [N x i8] and doing our own indexing.
@@ -221,8 +238,7 @@ package GNATLLVM.Arrays is
    --  isn't consistent with the number of bits, we can't use it either.
 
    function Bounds_To_Length
-     (In_Low, In_High : BA_Data;
-      Not_Superflat   : Boolean := False) return BA_Data;
+     (Low, High : BA_Data; Not_Superflat : Boolean := False) return BA_Data;
 
    function Data_Index_In_BD_Type (V : GL_Value) return unsigned
      with Pre  => Relationship (V)

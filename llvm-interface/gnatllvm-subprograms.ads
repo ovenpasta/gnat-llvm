@@ -42,6 +42,11 @@ package GNATLLVM.Subprograms is
    --  a subprogram type will be created from it or a subprogram type
    --  directly.
 
+   procedure Add_Subprogram_Extension_Attributes
+     (V : Value_T; E : Subprogram_Type_Or_Kind_Id; Call_Site : Boolean);
+   --  Add the integer extension attributes signext/zeroext to V, an LLVM
+   --  function corresponding to entity E, or one of its call sites.
+
    function Create_Subprogram_Access_Type return MD_Type
      with Post => Present (Create_Subprogram_Access_Type'Result);
    --  Return a structure type that embeds Subp_Type and a static link pointer
@@ -292,6 +297,9 @@ package GNATLLVM.Subprograms is
    procedure Add_Functions_To_Module;
    --  Called at end of compilation to add functions to the module for which
    --  we haven't emitted a body.
+
+   procedure Emit_Null_Statement (N : N_Null_Statement_Id);
+   --  Generate code for a null statement.
 
    Current_Subp             : Opt_Subprogram_Kind_Id  := Empty;
    --  The spec entity for the subprogram currently being compiled

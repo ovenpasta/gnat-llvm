@@ -40,6 +40,10 @@ package GNATLLVM.MDType is
 
    procedure Discard (MD : MD_Type) is null;
 
+   function Hash (MD : MD_Type) return Header_Num is
+     (Header_Num (Integer (MD) mod Header_Max))
+     with Pre => Present (MD);
+
    type MD_Type_Array is array (Nat range <>) of MD_Type;
 
    --  Define MD_type versions of types that we use throughout
@@ -47,6 +51,7 @@ package GNATLLVM.MDType is
    Bit_MD      : MD_Type := No_MD_Type;
    Byte_MD     : MD_Type := No_MD_Type;
    Size_MD     : MD_Type := No_MD_Type;
+   Bitsize_MD  : MD_Type := No_MD_Type;
    Max_Int_MD  : MD_Type := No_MD_Type;
    Void_Ptr_MD : MD_Type := No_MD_Type;
    Address_MD  : MD_Type := No_MD_Type;
@@ -203,14 +208,19 @@ package GNATLLVM.MDType is
 
    function Get_Type_Size (MD : MD_Type) return ULL
      with Pre => Present (MD);
-   function Get_Scalar_Bit_Size (MD : MD_Type) return ULL
+   function Get_Type_Size_In_Bytes (MD : MD_Type) return ULL
      with Pre => Present (MD);
+   function Get_Scalar_Size (MD : MD_Type) return Nat
+     with Pre => Is_Integer (MD) or else Is_Float (MD)
+                 or else MD = Void_Ptr_MD;
    function Get_Type_Alignment (MD : MD_Type) return Nat
+     with Pre => Present (MD);
+   function Get_Type_Alignment_In_Bytes (MD : MD_Type) return Nat
      with Pre => Present (MD);
 
    function Make_Volatile (MD : MD_Type; B : Boolean := True) return MD_Type
      with Pre => Present (MD), Post => Is_Volatile (Make_Volatile'Result) = B;
-   procedure Make_Volatile (MD : in out MD_Type; B : Boolean := False)
+   procedure Make_Volatile (MD : in out MD_Type; B : Boolean := True)
      with Pre => Present (MD), Post => Is_Volatile (MD) = B;
    --  Create a copy of MD that's marked as volatile
 
@@ -225,6 +235,16 @@ package GNATLLVM.MDType is
       Unsigned : Boolean := False;
       Unknown  : Boolean := False) return MD_Type
      with Post => Int_Bits (Int_Ty'Result) = Bits
+                  and then Is_Unknown_Sign (Int_Ty'Result) = Unknown
+                  and then (Unknown
+                            or else Is_Unsigned (Int_Ty'Result) = Unsigned);
+   function Int_Ty
+     (Bits     : ULL;
+      Unsigned : Boolean := False;
+      Unknown  : Boolean := False) return MD_Type
+   is
+     (Int_Ty (Nat (Bits), Unsigned, Unknown))
+     with Post => Int_Bits (Int_Ty'Result) = Nat (Bits)
                   and then Is_Unknown_Sign (Int_Ty'Result) = Unknown
                   and then (Unknown
                             or else Is_Unsigned (Int_Ty'Result) = Unsigned);

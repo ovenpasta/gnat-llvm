@@ -153,84 +153,13 @@ package GNATLLVM.Instructions is
      with Pre  => Present (V) and then Present (MD),
           Post => Present (Bit_Cast_To_Relationship'Result);
 
-   function Pointer_Cast
-     (V : GL_Value; GT : GL_Type; Name : String := "") return GL_Value
-     with Pre  => Is_Pointer (V) and then Present (GT),
-          Post => Is_Pointer (Pointer_Cast'Result), Inline;
-
-   function Pointer_Cast
-     (V, T : GL_Value; Name : String := "") return GL_Value
-   is
-     (Initialize_TBAA
-        (G_From (Pointer_Cast (IR_Builder, +V, +Type_Of (T), Name), T)))
-     with Pre  => Is_Pointer (V) and then Is_Pointer (T),
-          Post => Is_Pointer (Pointer_Cast'Result);
-
-   function Pointer_Cast
-     (V : GL_Value; MD : MD_Type; Name : String := "") return GL_Value
-   is
-     (Initialize_TBAA
-        (GM (Pointer_Cast (IR_Builder, +V, +MD, Name), Related_Type (V),
-             MD, Relationship (V), V)))
-     with Pre  => Is_Pointer (V) and then Is_Pointer (MD),
-          Post => Is_Pointer (Pointer_Cast'Result);
-
-   function Ptr_To_Ref
-     (V : GL_Value; GT : GL_Type; Name : String := "") return GL_Value
-     with Pre  => Is_Pointer (V) and then Present (GT),
-          Post => Is_Pointer (Ptr_To_Ref'Result), Inline;
-
-   function Ptr_To_Array_Ref
-     (V : GL_Value; GT : GL_Type; Name : String := "") return GL_Value
+   function Ptr_To_Array_Ref (V : GL_Value; GT : GL_Type) return GL_Value
      with Pre  => Is_Pointer (V) and then Present (GT),
           Post => Is_Pointer (Ptr_To_Array_Ref'Result)
                   and then Is_Variable_Array
                              (Designated_Type
                                (Type_Of (Ptr_To_Array_Ref'Result))),
           Inline;
-
-   function Ptr_To_Ref (V, T : GL_Value; Name : String := "") return GL_Value
-     with Pre  => Is_Pointer (V) and then Is_Pointer (T),
-          Post => Is_Pointer (Ptr_To_Ref'Result), Inline;
-
-   function Ptr_To_Relationship
-     (V    : GL_Value;
-      GT   : GL_Type;
-      R    : GL_Relationship;
-      Name : String := "") return GL_Value
-     with Pre  => Is_Pointer (V) and then Present (GT),
-          Post => Is_Pointer (Ptr_To_Relationship'Result), Inline;
-
-   function Ptr_To_Relationship
-     (V    : GL_Value;
-      MD   : MD_Type;
-      R    : GL_Relationship;
-      Name : String := "") return GL_Value
-   is
-     (Initialize_TBAA
-        (GM (Pointer_Cast (IR_Builder, +V, +MD, Name),
-             Related_Type (V), MD, R, V)))
-     with Pre  => Is_Pointer (V) and then Present (MD),
-          Post => Is_Pointer (Ptr_To_Relationship'Result), Inline;
-
-   function Ptr_To_Relationship
-     (V    : GL_Value;
-      MD   : MD_Type;
-      GT   : GL_Type;
-      R    : GL_Relationship;
-      Name : String := "") return GL_Value
-   is
-     (Initialize_TBAA
-        (GM (Pointer_Cast (IR_Builder, +V, +MD, Name), GT, MD, R, V)))
-     with Pre  => Is_Pointer (V) and then Present (MD) and then Present (GT),
-          Post => Is_Pointer (Ptr_To_Relationship'Result), Inline;
-
-   function Ptr_To_Relationship
-     (V, T : GL_Value;
-      R    : GL_Relationship;
-      Name : String := "") return GL_Value
-     with Pre  => Is_Pointer (V) and then Present (T),
-          Post => Is_Pointer (Ptr_To_Relationship'Result), Inline;
 
    function Trunc
      (V : GL_Value; GT : GL_Type; Name : String := "") return GL_Value
@@ -675,8 +604,10 @@ package GNATLLVM.Instructions is
      (LHS mod Const_Int (LHS, +RHS));
 
    function To_Bytes (V : GL_Value) return GL_Value is
-     (Set_Alignment ((V + (BPU - 1)) / BPU, Alignment (V) / BPU))
-     with Pre => Present (V), Post => Present (To_Bytes'Result);
+     ((V + (BPU - 1)) / BPU)
+     with Pre => Present (V);
+
+   function Ident (V : GL_Value) return GL_Value is (V);
 
    function Build_Select
      (C_If, C_Then, C_Else : GL_Value; Name : String := "") return GL_Value
@@ -960,9 +891,11 @@ package GNATLLVM.Instructions is
           Post => Present (Null_Derived_Ptr'Result);
 
    function Call
-     (Func : GL_Value;
-      Args : GL_Value_Array;
-      Name : String := "") return GL_Value
+     (Func   : GL_Value;
+      Args   : GL_Value_Array;
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location) return GL_Value
      with Pre  => Present (Func)
                   and then (for all V of Args => Present (V)),
           Post => Present (Call'Result), Inline;
@@ -971,7 +904,9 @@ package GNATLLVM.Instructions is
      (Func   : GL_Value;
       Fn_MD  : MD_Type;
       Args   : GL_Value_Array;
-      Name   : String := "") return GL_Value
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location) return GL_Value
      with Pre  => Present (Func) and then Present (Fn_MD)
                   and then (for all V of Args => Present (V)),
           Post => Present (Call'Result), Inline;
@@ -981,7 +916,9 @@ package GNATLLVM.Instructions is
       Fn_MD  : MD_Type;
       Args   : GL_Value_Array;
       GT     : GL_Type;
-      Name   : String := "") return GL_Value
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location) return GL_Value
      with Pre  => Present (Func) and then Present (GT)
                   and then Present (Fn_MD)
                   and then (for all V of Args => Present (V)),
@@ -991,16 +928,20 @@ package GNATLLVM.Instructions is
      (Func   : GL_Value;
       Fn_MD  : MD_Type;
       Args   : GL_Value_Array;
-      Name   : String := "") return GL_Value
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location) return GL_Value
      with Pre  => Present (Func) and then Present (Fn_MD)
                   and then (for all V of Args => Present (V)),
           Post => Is_Reference (Call_Ref'Result), Inline;
 
    function Call_Relationship
-     (Func : GL_Value;
-      Args : GL_Value_Array;
-      R    : GL_Relationship;
-      Name : String := "") return GL_Value
+     (Func   : GL_Value;
+      Args   : GL_Value_Array;
+      R      : GL_Relationship;
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location) return GL_Value
      with Pre  => Present (Func)
                   and then (for all V of Args => Present (V)),
           Post => Present (Call_Relationship'Result), Inline;
@@ -1009,7 +950,9 @@ package GNATLLVM.Instructions is
       Fn_MD  : MD_Type;
       Args   : GL_Value_Array;
       R      : GL_Relationship;
-      Name   : String := "") return GL_Value
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location) return GL_Value
      with Pre  => Present (Func) and then Present (Fn_MD)
                   and then (for all V of Args => Present (V)),
           Post => Present (Call_Relationship'Result), Inline;
@@ -1017,42 +960,31 @@ package GNATLLVM.Instructions is
      --  relationship.
 
    procedure Call
-     (Func : GL_Value; Args : GL_Value_Array; Name : String := "")
-     with Pre => Present (Func)
-                  and then (for all V of Args => Present (V)),
-          Inline;
+     (Func   : GL_Value;
+      Args   : GL_Value_Array;
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location)
+   with Pre => Present (Func)
+               and then (for all V of Args => Present (V)),
+     Inline;
 
    procedure Call
      (Func   : GL_Value;
       Fn_MD  : MD_Type;
       Args   : GL_Value_Array;
-      Name   : String := "")
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location;
+      SRet   : MD_Type    := No_MD_Type)
      with Pre => Present (Func) and then Present (Fn_MD)
                   and then (for all V of Args => Present (V)),
           Inline;
 
-   function Get_Pointer_Address (Ptr : GL_Value) return GL_Value
-     with Pre  => Is_Address (Ptr) or else Is_Pointer (Ptr),
-          Post => Present (Get_Pointer_Address'Result);
-
-   function Set_Pointer_Address (Ptr, Addr : GL_Value) return GL_Value
-     with Pre  => (Is_Address (Ptr) or else Is_Pointer (Ptr))
-                  and then Is_Integer_Type (Addr),
-          Post => Present (Set_Pointer_Address'Result);
-
-   function Address_Add (Ptr, Offset : GL_Value) return GL_Value is
-     (if   Tagged_Pointers
-      then (if   Is_Const_0 (Offset) then Ptr
-            else Set_Pointer_Address (Ptr, Get_Pointer_Address (Ptr) + Offset))
-      else Ptr + Offset)
-     with Pre  => Is_Address (Ptr) and then Is_Integer_Type (Offset),
-          Post => Is_Address (Address_Add'Result);
-   --  Add an offset to a pointer.
-   --  ??? We should really fold Set_Pointer_Address (Get_Pointer_Address (X)),
-   --  but we can't test that now, so do it this way.
-
-   function Address_Sub (Ptr, Offset : GL_Value) return GL_Value is
-     (Address_Add (Ptr, -Offset));
+   procedure Add_Struct_Return_Attribute (Func : GL_Value; MD : MD_Type)
+     with Pre => Is_A_Function (Func) and then Present (MD);
+   --  Mark the first parameter of Func as a pointer to caller-allocated space
+   --  for a return value of type MD.
 
    function Landing_Pad
      (MD               : MD_Type;
@@ -1112,6 +1044,12 @@ package GNATLLVM.Instructions is
    procedure Build_Wasm_Rethrow (Pad : Value_T; Unwind_BB : Basic_Block_T);
    --  Re-raise from inside the funclet Pad via llvm.wasm.rethrow.  Unwind_BB
    --  is where the exception goes next (No_BB_T = to caller).
+
+   function Asm_Operand_Type (GT : GL_Type) return GL_Type
+     with Pre  => Present (GT),
+          Post => Present (Asm_Operand_Type'Result);
+   --  Widen integer operands to a standard width, preserving signedness.
+   --  Other operand types are unchanged.
 
    function Inline_Asm
      (Args           : GL_Value_Array;

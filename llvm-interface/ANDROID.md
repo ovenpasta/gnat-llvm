@@ -300,8 +300,8 @@ How the gaps turned out:
 1. **Cross build.** `target` and `llvm_target` were overridable already
    (from the make command line, as CI does), but they must not reach
    `setup`, whose `configure_default_target.sh` would make Android the
-   compiler's default triple: hence the sub-make. `CROSSGCC` (`OSCONS_CC`)
-   is the NDK `clang --target=<triple>` with `-fno-integrated-as`:
+   compiler's default triple: hence the sub-make. `OSCONS_CC` is the NDK
+   `clang --target=<triple>`, with `OSCONS_SWITCHES=-fno-integrated-as`:
    clang's integrated assembler rejects the `->CND:` text that
    `s-oscons-tmplt.c` puts in inline asm for `xoscons`, even with `-S`.
    The ARM `sigtramp-android.c` includes `<sigtramp-android-asm.h>`, so the

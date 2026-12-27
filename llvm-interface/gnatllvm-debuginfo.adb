@@ -16,8 +16,10 @@
 ------------------------------------------------------------------------------
 
 with Opt;        use Opt;
+with Sem_Aux;    use Sem_Aux;
 with Sem_Util;   use Sem_Util;
 with Sinput;     use Sinput;
+with Snames;     use Snames;
 with Stand;      use Stand;
 with Table;      use Table;
 with Uintp.LLVM; use Uintp.LLVM;
@@ -33,6 +35,7 @@ with GNATLLVM.Records;       use GNATLLVM.Records;
 with GNATLLVM.Subprograms;   use GNATLLVM.Subprograms;
 with GNATLLVM.Types;         use GNATLLVM.Types;
 with GNATLLVM.Utils;         use GNATLLVM.Utils;
+with GNATLLVM.Variables;     use GNATLLVM.Variables;
 with GNATLLVM.Wrapper;       use GNATLLVM.Wrapper;
 
 package body GNATLLVM.DebugInfo is
@@ -93,13 +96,12 @@ package body GNATLLVM.DebugInfo is
           Post => Present (Create_Location'Result);
    --  Return debug metadata for a location
 
-   function Create_Pointer_To
-     (MD : Metadata_T; E : Entity_Id) return Metadata_T is
+   function Create_Pointer_To (MD : Metadata_T) return Metadata_T is
      (Create_Pointer_Type (MD, ULL (Thin_Pointer_Size), Thin_Pointer_Size))
-     with Pre  => Present (MD) and then Present (E),
+     with Pre  => Present (MD),
           Post => Present (Create_Pointer_To'Result);
    --  Given MD, debug metadata for some type, create debug metadata for a
-   --  pointer to that type. E and Suffix is used for naming the type.
+   --  pointer to that type.
 
    function Convert_Bound_To_Metadata
      (GT : GL_Type; Dimension : Nat; Lower_Bound : Boolean;
@@ -145,8 +147,7 @@ package body GNATLLVM.DebugInfo is
 
    function Create_Bounds_Type_Data
      (GT : GL_Type; Size : out ULL) return Metadata_T
-     with Pre  => Present (GT)
-                  and then Is_Unconstrained_Array (Full_Base_Type (GT)),
+     with Pre  => Present (GT),
           Post => Present (Create_Bounds_Type_Data'Result);
    --  Create debug information for the bounds of type GT and return the
    --  size of the resulting structure.
@@ -157,12 +158,24 @@ package body GNATLLVM.DebugInfo is
    --  Create debug information for the bounds and data of type GT if
    --  possible.
 
+   function Create_Fat_Pointer_Type_Data_From_Array (GT : GL_Type;
+                                                     Array_Type : Metadata_T)
+     return Metadata_T
+     with Pre => Present (GT);
+
    function Create_Fat_Pointer_Type_Data (GT : GL_Type) return Metadata_T
      with Pre => Present (GT)
                  and then Is_Unconstrained_Array (Full_Designated_Type (GT));
    --  Create debug information for a fat pointer to GT. We cant't
    --  do this if we can't make debug information for the component type
    --  of the array type.
+
+   function Get_Module (N : Node_Id; Std : Boolean := False) return Metadata_T
+     with Pre => Present (N);
+   --  Return the LLVM module metadata object for the package N.  When
+   --  STD is False (the default), returns No_Metadata_T if N is the
+   --  "standard" package.  STD should only be passed when creating a
+   --  renaming of Standard.
 
    function Get_Scope_For (E : Entity_Id) return Metadata_T
      with Pre => Present (E);
@@ -174,17 +187,17 @@ package body GNATLLVM.DebugInfo is
      with Pre => Present (E);
    --  Return the unqualified name of the entity.
 
+   function Declared_In_Package_Body (E : Entity_Id) return Boolean
+     with Pre => Present (E);
+   --  True if the declaration of E is immediately enclosed by a package
+   --  body, so that its debug information doesn't mark it as external.
+
    function Get_Possibly_Local_Name (E : Entity_Id) return String
      with Pre => Present (E);
    --  Return the correct DWARF name to use for the entity.  If the
    --  entity has CU scope, the full name is returned, but if the
    --  entity has a more local scope, just the unqualified name is
    --  returned.
-
-   function Create_Global_Variable_Declaration (E : Entity_Id)
-     return Metadata_T with Pre => Present (E);
-   --  Return the LLVM declaration of a global variable representing
-   --  E, creating it if necessary.
 
    Debug_Loc_Sloc  : Source_Ptr := No_Location;
    Debug_Loc_Scope : Metadata_T := No_Metadata_T;
@@ -213,6 +226,26 @@ package body GNATLLVM.DebugInfo is
       end if;
    end Pop_Debug_Scope;
 
+   ----------------
+   -- Get_Module --
+   ----------------
+
+   function Get_Module (N : Node_Id; Std : Boolean := False) return Metadata_T
+   is
+      M : Metadata_T := Get_Debug_Metadata_N (N);
+   begin
+      if No (M) and then (Std or else N /= Standard_Standard) then
+         M := DI_Create_Module (DI_Builder,
+                                Get_Scope_For (N),
+                                Get_Unqualified_Name (N));
+         Set_Debug_Metadata (N, M);
+      end if;
+      if not Std and then N = Standard_Standard then
+         M := No_Metadata_T;
+      end if;
+      return M;
+   end Get_Module;
+
    -------------------
    -- Get_Scope_For --
    -------------------
@@ -220,37 +253,35 @@ package body GNATLLVM.DebugInfo is
    function Get_Scope_For (E : Entity_Id) return Metadata_T is
       S : Node_Id := Scope (E);
    begin
-      --  In most cases, artificial types can be put at CU scope.
-      --  However, if an artificial array type depends on a
-      --  discriminant, then it must appear in the enclosing record's
-      --  scope, to ensure that the discriminant DIE is written before
-      --  the reference to it.
+      --  If an array type depends on a discriminant, then it must
+      --  appear in the enclosing record's scope, to ensure that the
+      --  discriminant DIE is written before the reference to it.
       if Size_Depends_On_Discriminant (E) then
          return Get_Debug_Metadata (Get_Fullest_View (S));
-      elsif not Comes_From_Source (E) or not Types_Can_Have_Function_Scope then
+      elsif E in Type_Kind_Id and not Types_Can_Have_Function_Scope
+      then
          return No_Metadata_T;
       end if;
       while Present (S) loop
-         --  For the time being only function scopes are considered. The
-         --  scope is that of the subprogram itself, not the current one:
-         --  the type is made when it's first needed, which may be in a
-         --  lexical block of the subprogram or in another subprogram, such
-         --  as a nested one. If the subprogram has no debug information
-         --  yet, use the CU scope.
+         case Ekind (S) is
 
-         if Ekind (S) = E_Function or else Ekind (S) = E_Procedure then
-            declare
-               V : constant GL_Value := Get_Value (S);
+            when E_Function | E_Procedure =>
+               begin
+                  return Get_Debug_Metadata_N (S);
+               end;
 
-            begin
-               if Present (V) and then Is_A_Function (V) then
-                  return Get_Subprogram_Debug_Metadata (V);
-               else
-                  return No_Metadata_T;
-               end if;
-            end;
-         end if;
-         S := Scope (S);
+            when E_Package | E_Package_Body =>
+               begin
+                  if Is_Wrapper_Package (S) then
+                     S := Scope (Related_Instance (S));
+                  else
+                     return Get_Module (S);
+                  end if;
+               end;
+
+            when others => S := Scope (S);
+
+         end case;
       end loop;
       return No_Metadata_T;
    end Get_Scope_For;
@@ -263,6 +294,15 @@ package body GNATLLVM.DebugInfo is
       Buf : Bounded_String;
    begin
       Append_Unqualified (Buf, Chars (E));
+      --  The subprogram implementing a task body is given a "TKB"
+      --  suffix, but we don't want that, and it seemed better to omit
+      --  it here and generate nice-looking DWARF than to work around
+      --  this in gdb.
+      if Buf.Length > 3
+         and then Buf.Chars (Buf.Length - 2 .. Buf.Length) = "TKB"
+      then
+         Buf.Length := Buf.Length - 3;
+      end if;
       return +Buf;
    end Get_Unqualified_Name;
 
@@ -297,7 +337,7 @@ package body GNATLLVM.DebugInfo is
       --  If we're emitting debug info, set up everything we need to do  so.
 
       if Emit_Debug_Info then
-         Add_Debug_Flags (Module);
+         Add_Debug_Flags (Module, Dwarf_Version);
          DI_Builder         := Create_DI_Builder (Module);
          Debug_Compile_Unit :=
            DI_Create_Compile_Unit
@@ -424,8 +464,7 @@ package body GNATLLVM.DebugInfo is
    ----------------------------------
 
    function Create_Subprogram_Debug_Info
-     (Func     : GL_Value;
-      N        : Node_Id;
+     (N        : Node_Id;
       E        : Opt_Subprogram_Kind_Id := Empty;
       Name     : String                 := "";
       Ext_Name : String                 := "") return Metadata_T
@@ -444,14 +483,19 @@ package body GNATLLVM.DebugInfo is
         (if   RK = None then No_Metadata_T
          else Create_Type_Data (Full_GL_Type (E)));
       Num_MDs     : constant Nat                   :=
-        (if   Present (E) then (Number_In_Params (E) +
-                                (if RK = Return_By_Parameter then 1 else 0))
+        (if   Present (E) then Number_In_Params (E)
          else 0);
       Types      : Metadata_Array (0 .. Num_MDs);
-      S_Name     : constant String                 :=
+      S_Full_Name : constant String :=
         (if Name /= "" then Name else Get_Name (E));
+      S_Name     : constant String                 :=
+        (if   not Emit_Debug_Info or else Name /= ""
+         then Name
+         else Get_Unqualified_Name (E));
       S_Ext_Name : constant String                 :=
-        (if Ext_Name /= "" then Ext_Name else Get_Ext_Name (E));
+        (if   not Emit_Debug_Info or else Ext_Name /= ""
+         then Ext_Name
+         else Get_Ext_Name (E));
       File_Node     : constant Metadata_T          :=
         (if   Emit_Debug_Info
          then Get_Debug_File_Node (Get_Source_File_Index (Sloc (N)))
@@ -482,7 +526,7 @@ package body GNATLLVM.DebugInfo is
          --  If the subprogram has a return value, add it to the list of fields
 
          if LRK = Struct_Out_Subprog then
-            OK := Add_Field (Field_MDs, Idx, Offset, Rec_Align, "return_",
+            OK := Add_Field (Field_MDs, Idx, Offset, Rec_Align, "RETVAL",
                              Sloc (E), Get_Type_Alignment (Full_GL_Type (E)),
                              0, GT => Full_GL_Type (E));
          end if;
@@ -515,6 +559,10 @@ package body GNATLLVM.DebugInfo is
 
       if Emit_Debug_Info then
 
+         if Present (E) and then Present (Get_Debug_Metadata (E)) then
+            return Get_Debug_Metadata (E);
+         end if;
+
          --  Collect the types of all the parameters, handling types passed
          --  by reference in a simplistic manner by just making a pointer
          --  type.
@@ -525,7 +573,7 @@ package body GNATLLVM.DebugInfo is
 
             begin
                if Present (MD) and then Param_Is_Reference (P) then
-                  MD := Create_Pointer_To (MD, P);
+                  MD := Create_Pointer_To (MD);
                end if;
 
                Types (Idx) := MD;
@@ -543,12 +591,11 @@ package body GNATLLVM.DebugInfo is
          elsif No (Ret_MD) then
             Types (0) := No_Metadata_T;
          elsif LRK = Subprog_Return and then RK = RK_By_Reference then
-            Types (0) := Create_Pointer_To (Ret_MD, E);
+            Types (0) := Create_Pointer_To (Ret_MD);
          elsif LRK = Subprog_Return and then RK = Value_Return then
             Types (0) := Ret_MD;
          elsif RK = Return_By_Parameter then
-            Types (0) := No_Metadata_T;
-            Types (Idx) := Create_Pointer_To (Ret_MD, E);
+            Types (0) := Ret_MD;
          else
             Types (0) := No_Metadata_T;
          end if;
@@ -556,38 +603,109 @@ package body GNATLLVM.DebugInfo is
          --  Now create and return the metadata
 
          declare
-            Dyn_Scope_E   : constant Entity_Id           :=
-              (if Present (E) then Enclosing_Subprogram_Scope (E) else Empty);
-            Dyn_Scope_Val : constant GL_Value            :=
-              (if   Present (Dyn_Scope_E) then Get_Value (Dyn_Scope_E)
-               else No_GL_Value);
-            Dyn_Scope     : constant Metadata_T          :=
-              (if   Present (Dyn_Scope_Val)
-               then Get_Subprogram_Debug_Metadata (Dyn_Scope_Val)
-               else File_Node);
             Sub_Type_Node : constant Metadata_T          :=
               DI_Builder_Create_Subroutine_Type
               (File_Node, Types, DI_Flag_Zero);
             Is_Main : constant Boolean := S_Ext_Name = "main";
-            Function_Node : constant Metadata_T          :=
+            Scope : constant Metadata_T := (if Present (E) and then not Is_Main
+                                            then Get_Scope_For (E)
+                                            else No_Metadata_T);
+            Function_Node : constant Metadata_T :=
               DI_Create_Function
-                (Dyn_Scope,
+                (Scope,
                  (if Is_Main then S_Ext_Name else S_Name),
-                 (if S_Ext_Name = S_Name or else Is_Main
+                 (if S_Ext_Name = S_Full_Name or else Is_Main
                   then ""
                   else S_Ext_Name),
-                 File_Node, Line_Number, Sub_Type_Node, False, True,
+                 File_Node, Line_Number, Sub_Type_Node, False,
+                 (if No (E) then True
+                  else Present (Subprogram_Body_Entity (E))),
                  Line_Number, DI_Flag_Zero,
                  Code_Gen_Level /= Code_Gen_Level_None);
 
          begin
-            Set_Subprogram_Debug_Metadata (Func, Function_Node);
+            if Present (E) then
+               Set_Debug_Metadata (E, Function_Node);
+            end if;
             return Function_Node;
          end;
       else
          return No_Metadata_T;
       end if;
    end Create_Subprogram_Debug_Info;
+
+   ----------------------------------
+   -- Create_Subprogram_Debug_Info --
+   ----------------------------------
+
+   function Create_Subprogram_Debug_Info
+     (Func     : GL_Value;
+      N        : Node_Id;
+      E        : Opt_Subprogram_Kind_Id := Empty;
+      Name     : String                 := "";
+      Ext_Name : String                 := "") return Metadata_T
+   is
+      Info : constant Metadata_T :=
+        Create_Subprogram_Debug_Info (N, E, Name, Ext_Name);
+   begin
+      if Present (Info) then
+         Set_Subprogram_Debug_Metadata (Func, Info);
+      end if;
+      return Info;
+   end Create_Subprogram_Debug_Info;
+
+   --------------------------------
+   -- Create_Subprogram_Renaming --
+   --------------------------------
+
+   function Create_Subprogram_Renaming (N : Node_Id) return Metadata_T
+   is
+      Renaming : constant Node_Id := Defining_Entity (N);
+      Renamed : constant Node_Id := Renamed_Entity (Renaming);
+      MD : Metadata_T := No_Metadata_T;
+   begin
+      if Emit_Debug_Info then
+         if Needs_Debug_Info (Renaming) and then
+            not Is_Intrinsic_Subprogram (Renaming) and then
+            Present (Renamed) and then
+            not Is_Intrinsic_Subprogram (Renamed) and then
+            --  Don't emit renamings of enumeration literals here.
+            Ekind (Renamed) in Subprogram_Kind
+         then
+            MD := Create_Subprogram_Debug_Info (N, Renamed);
+            MD := DI_Create_Imported_Declaration
+              (Get_Scope_For (Renaming), MD,
+               Get_Debug_File_Node (Get_Source_File_Index (Sloc (N))),
+               Get_Logical_Line_Number (Sloc (N)),
+               Get_Unqualified_Name (Renaming));
+         end if;
+      end if;
+      return MD;
+   end Create_Subprogram_Renaming;
+
+   -----------------------------------
+   -- Create_Subprogram_Declaration --
+   -----------------------------------
+
+   procedure Create_Subprogram_Declaration (Func : GL_Value;
+                                            E : Subprogram_Kind_Id)
+   is
+      --  Only emit debug info for imports; but there's no need for
+      --  anything when emitting C.
+      MD : constant Metadata_T :=
+        (if not Emit_C and then No (Subprogram_Body_Entity (E))
+            and then Is_Imported (E)
+         then Create_Subprogram_Debug_Info (Func, E, E)
+         else No_Metadata_T);
+   begin
+      if Present (MD) then
+         --  LLVM requires us to wrap the function declaration in an
+         --  import to prevent it from being discarded.  The import is
+         --  "empty" and gdb just ignores it.
+         Discard (DI_Create_Imported_Declaration (No_Metadata_T, MD,
+                                                  No_Metadata_T, 0, ""));
+      end if;
+   end Create_Subprogram_Declaration;
 
    ------------------------------
    -- Push_Lexical_Debug_Scope --
@@ -682,6 +800,7 @@ package body GNATLLVM.DebugInfo is
       Offset    : ULL                 := 0;
       Field_MDs : Metadata_Array (1 .. Ndim * 2);
       Idx       : Nat                 := Field_MDs'First;
+      Fortran   : constant Boolean    := Convention (GT) = Convention_Fortran;
 
    begin
       for J in 0 .. Ndim - 1 loop
@@ -689,18 +808,35 @@ package body GNATLLVM.DebugInfo is
             B_GT  : constant GL_Type := Array_Index_Sub_GT (GT, J);
             Align : constant Nat     := Get_Type_Alignment (B_GT);
             Ok : Boolean;
+            Name  : constant Int     := (if Fortran then Ndim - J - 1 else J);
 
          begin
             Ok := Add_Field (Field_MDs, Idx, Offset, Rec_Align,
-                             "LB" & To_String (J), S, Align, 0,
+                             "LB" & To_String (Name), S, Align, 0,
                              GT => B_GT);
             pragma Assert (Ok);
             Ok := Add_Field (Field_MDs, Idx, Offset, Rec_Align,
-                             "UB" & To_String (J), S, Align, 0,
+                             "UB" & To_String (Name), S, Align, 0,
                              GT => B_GT);
             pragma Assert (Ok);
          end;
       end loop;
+
+      if Fortran then
+         declare
+            Low  : Int := Field_MDs'First;
+            High : Int := Field_MDs'Last;
+            Elt  : Metadata_T;
+         begin
+            while Low < High loop
+               Elt := Field_MDs (Low);
+               Field_MDs (Low) := Field_MDs (High);
+               Field_MDs (High) := Elt;
+               Low := Low + 1;
+               High := High - 1;
+            end loop;
+         end;
+      end if;
 
       --  Compute the size taking into account the record alignment
 
@@ -765,50 +901,30 @@ package body GNATLLVM.DebugInfo is
 
    end Create_Bounds_And_Data_Type_Data;
 
-   ----------------------------------
-   -- Create_Fat_Pointer_Type_Data --
-   ----------------------------------
+   ---------------------------------------------
+   -- Create_Fat_Pointer_Type_Data_From_Array --
+   ---------------------------------------------
 
-   function Create_Fat_Pointer_Type_Data (GT : GL_Type) return Metadata_T is
+   function Create_Fat_Pointer_Type_Data_From_Array (GT : GL_Type;
+                                                     Array_Type : Metadata_T)
+     return Metadata_T
+   is
       S           : constant Source_Ptr := Sloc (GT);
-      DT          : constant GL_Type    := Full_Designated_GL_Type (GT);
-      CT          : constant GL_Type    := Full_Component_GL_Type (DT);
       Size        : constant ULL        := ULL (Thin_Pointer_Size);
       Align       : constant Nat        := Thin_Pointer_Size;
-      Ndim        : constant Nat        := Number_Dimensions (DT);
       Bounds_Size : ULL;
       Bounds_MD   : constant Metadata_T :=
-        Create_Bounds_Type_Data (DT, Bounds_Size);
-      P_Bounds_MD : constant Metadata_T :=
-        Create_Pointer_To (Bounds_MD, Full_Etype (GT));
-      Comp_MD     : constant Metadata_T := Create_Type_Data (CT);
-      P_Comp_MD   : Metadata_T;
+        Create_Bounds_Type_Data (GT, Bounds_Size);
+      P_Bounds_MD : constant Metadata_T := Create_Pointer_To (Bounds_MD);
+      --  GDB expects P_ARRAY to have type pointer-to-array.
+      P_Comp_MD   : constant Metadata_T := Create_Pointer_To (Array_Type);
       Field_MDs   : Metadata_Array (1 .. 2);
       Rec_Align   : Nat                 := Thin_Pointer_Size;
       Offset      : ULL                 := 0;
       Idx         : Nat                 := 1;
-      Ranges      : Metadata_Array (0 .. Ndim - 1);
       Ok          : Boolean;
 
    begin
-      --  If we can't make data for the component type, we can't make
-      --  data for the fat pointer.
-
-      if No (Comp_MD) then
-         return No_Metadata_T;
-      end if;
-
-      --  GDB expects P_ARRAY to have type pointer-to-array.  The
-      --  bounds here do not matter, but it's important that the
-      --  number of bounds match the type.
-      for J in 0 .. Ndim - 1 loop
-         Ranges (J) := DI_Builder_Get_Or_Create_Subrange (DI_Builder, 0, 0);
-      end loop;
-      P_Comp_MD := Create_Array_Type_With_Name (DI_Builder, No_Metadata_T, "",
-                                                No_Metadata_T, 0, 0, Align,
-                                                Comp_MD, No_Metadata_T,
-                                                Ranges);
-      P_Comp_MD := Create_Pointer_To (P_Comp_MD, Full_Component_Type (DT));
 
       --  Add fields for pointers to bounds and component and create debug
       --  data for that structure.
@@ -825,6 +941,41 @@ package body GNATLLVM.DebugInfo is
          Get_Debug_File_Node (Get_Source_File_Index (S)),
          Get_Physical_Line_Number (S), Offset, Align, DI_Flag_Zero,
          No_Metadata_T, Field_MDs, 0, No_Metadata_T, "");
+
+   end Create_Fat_Pointer_Type_Data_From_Array;
+
+   ----------------------------------
+   -- Create_Fat_Pointer_Type_Data --
+   ----------------------------------
+
+   function Create_Fat_Pointer_Type_Data (GT : GL_Type) return Metadata_T is
+      DT          : constant GL_Type    := Full_Designated_GL_Type (GT);
+      CT          : constant GL_Type    := Full_Component_GL_Type (DT);
+      Align       : constant Nat        := Thin_Pointer_Size;
+      Ndim        : constant Nat        := Number_Dimensions (DT);
+      Comp_MD     : constant Metadata_T := Create_Type_Data (CT);
+      P_Comp_MD   : Metadata_T;
+      Ranges      : Metadata_Array (0 .. Ndim - 1);
+
+   begin
+      --  If we can't make data for the component type, we can't make
+      --  data for the fat pointer.
+
+      if No (Comp_MD) then
+         return No_Metadata_T;
+      end if;
+
+      --  The bounds here do not matter, but it's important that the
+      --  number of bounds match the type.
+      for J in 0 .. Ndim - 1 loop
+         Ranges (J) := DI_Builder_Get_Or_Create_Subrange (DI_Builder, 0, 0);
+      end loop;
+      P_Comp_MD := Create_Array_Type_With_Name (DI_Builder, No_Metadata_T, "",
+                                                No_Metadata_T, 0, 0, Align,
+                                                Comp_MD, No_Metadata_T,
+                                                Ranges);
+
+      return Create_Fat_Pointer_Type_Data_From_Array (DT, P_Comp_MD);
 
    end Create_Fat_Pointer_Type_Data;
 
@@ -843,9 +994,11 @@ package body GNATLLVM.DebugInfo is
             Bound : constant GL_Value :=
               Get_Array_Bound (GT, Dimension, Lower_Bound, No_GL_Value,
                                For_Orig => Packed);
+
          begin
             if Is_Constant (Bound) then
                begin
+
                   --  Since LLVM only really has signed scalar types
                   --  (and then some unsigned operations), we may end
                   --  up with a type bound that is incorrectly (for
@@ -854,13 +1007,15 @@ package body GNATLLVM.DebugInfo is
                   --  upper bound is 255, but this will show up as "i8
                   --  -1".  This function undoes the sign extension in
                   --  this scenario.
+
                   if Is_Unsigned_Type (Bound_Type) then
                      declare
                         Bitsize : constant Uint :=
-                          UI_From_ULL (Get_Scalar_Bit_Size (Bound_Type));
-                        Max     : constant Uint := 2**Bitsize;
+                          UI_From_ULL (ULL (Get_Scalar_Size (Bound_Type)));
+                        Max     : constant Uint := 2 ** Bitsize;
                         Masked  : constant Uint
                            := UI_From_GL_Value (Bound) mod Max;
+
                      begin
                         return Constant_As_Metadata (Masked);
                      end;
@@ -897,7 +1052,8 @@ package body GNATLLVM.DebugInfo is
             return Constant_As_Metadata (Intval (E_Bound));
 
          when others =>
-            return No_Metadata_T;
+            return Convert_To_Dwarf_Expression
+              (Annotated_Value (Emit_Expr (E_Bound)), Empty);
       end case;
    end Convert_Bound_To_Metadata;
 
@@ -921,16 +1077,14 @@ package body GNATLLVM.DebugInfo is
       Comp_Ty    : constant GL_Type
          := Get_GL_Type (Comp_TE);
       Inner_Type : constant Metadata_T := Create_Type_Data (Comp_Ty);
-      Ranges     : Metadata_Array (0 .. Number_Dimensions (Array_TE) - 1);
+      N_Dims     : constant Int := Number_Dimensions (Array_TE) - 1;
+      Ranges     : Metadata_Array (0 .. N_Dims);
       Stride     : Metadata_T := No_Metadata_T;
       E_Index : Opt_N_Is_Index_Id := First_Index (Array_TE);
+      Scope   : constant Metadata_T := Get_Scope_For (Array_TE);
+      Is_Fortran : constant Boolean :=
+        Convention (Array_TE) = Convention_Fortran;
    begin
-      if Is_Unconstrained_Array (Array_TE) then
-         --  LLVM does not allow a nameless unspecified type, so use
-         --  the original name in this instance.
-         return DI_Create_Unspecified_Type (Get_Name (Array_TE));
-      end if;
-
       --  For arrays, get the component type's data.
 
       for J in Ranges'Range loop
@@ -949,13 +1103,16 @@ package body GNATLLVM.DebugInfo is
             High_Exp : constant Metadata_T :=
               Convert_Bound_To_Metadata (GT, J, False, Is_Packed,
                                          Index_Type, High_Bound (E_Range), M);
+
+            Index : constant Int := (if Is_Fortran then N_Dims - J else J);
+
          begin
             if Low_Exp = No_Metadata_T or else High_Exp = No_Metadata_T then
                --  LLVM does not allow a nameless unspecified type, so use
                --  the original name in this instance.
                return DI_Create_Unspecified_Type (Get_Name (Array_TE));
             end if;
-            if J = 0 then
+            if Index = 0 then
                if Component_Size (Array_TE) /= Esize (Comp_TE) then
                   Stride :=
                     Convert_To_Dwarf_Expression (Component_Size (Array_TE),
@@ -967,9 +1124,9 @@ package body GNATLLVM.DebugInfo is
                     Convert_To_Dwarf_Expression (Esize (Comp_TE), Comp_TE);
                end if;
             end if;
-            Ranges (J) :=
+            Ranges (Index) :=
               Create_Subrange_Type
-                (DI_Builder, No_Metadata_T, "", No_Metadata_T,
+                (DI_Builder, Scope, "", No_Metadata_T,
                  No_Line_Number, 0, 0, DI_Flag_Zero,
                  Is_Unsigned_Type (Full_Etype (Index_Type)),
                  Base_Type_Data, Low_Exp, High_Exp, No_Metadata_T,
@@ -979,7 +1136,7 @@ package body GNATLLVM.DebugInfo is
          end;
       end loop;
 
-      return Create_Array_Type_With_Name (DI_Builder, Get_Scope_For (Array_TE),
+      return Create_Array_Type_With_Name (DI_Builder, Scope,
          Name, Get_Debug_File_Node (Get_Source_File_Index (S)),
          Get_Logical_Line_Number (S),
          Size, Align, Inner_Type, Stride, Ranges);
@@ -1104,8 +1261,10 @@ package body GNATLLVM.DebugInfo is
                           Ekind (TE) /= E_Modular_Integer_Subtype
                           and then Esize (TE) = RM_Size (TE);
                         Base_Type_Data :=
-                          DI_Create_Basic_Type
-                            ((if Uses_Full_Range then Name
+                          Create_Basic_Type
+                            (DI_Builder,
+                             (if Uses_Full_Range
+                              then Get_Possibly_Local_Name (TE)
                               --  Some versions of LLVM's DIBbuilder
                               --  asserts that a basic type must not
                               --  be nameless, so use a dummy name,
@@ -1113,6 +1272,9 @@ package body GNATLLVM.DebugInfo is
                               --  needed.
                               elsif DI_Nameless_Basic_Types then ""
                               else Name & "___UMT"),
+                             Name,
+                             Get_Debug_File_Node (Get_Source_File_Index (S)),
+                             Get_Physical_Line_Number (S), Get_Scope_For (TE),
                              Size, DW_ATE_Unsigned, DI_Flag_Zero);
                      else
                         Uses_Full_Range :=
@@ -1134,10 +1296,11 @@ package body GNATLLVM.DebugInfo is
                         else
                            Result :=
                              DI_Builder_Create_Typedef
-                               (Base_Type_Data, Name,
+                               (Base_Type_Data,
+                                Get_Possibly_Local_Name (TE),
                                 Get_Debug_File_Node
                                   (Get_Source_File_Index
-                                     (S)),
+                                    (S)),
                                 Get_Physical_Line_Number
                                   (S),
                                 Get_Scope_For (TE), Align);
@@ -1166,8 +1329,11 @@ package body GNATLLVM.DebugInfo is
          --  debug type.
 
          when E_Signed_Integer_Type =>
-            Result := DI_Create_Basic_Type (Name, Size, DW_ATE_Signed,
-                                            DI_Flag_Zero);
+            Result := Create_Basic_Type
+              (DI_Builder, Get_Possibly_Local_Name (TE), Name,
+               Get_Debug_File_Node (Get_Source_File_Index (S)),
+               Get_Physical_Line_Number (S), Get_Scope_For (TE),
+               Size, DW_ATE_Signed, DI_Flag_Zero);
 
          when Fixed_Point_Kind => Fixed_Point : declare
             Small : constant Ureal := Small_Value (TE);
@@ -1178,24 +1344,36 @@ package body GNATLLVM.DebugInfo is
             if Numer = 1 and then (Base = 2 or Base = 10) then
                begin
                   if Base = 2 then
-                     Result := Create_Binary_Fixed_Point_Type (DI_Builder,
-                        Name, Size, Align, Is_Unsigned_Type (TE), -(+Denom));
+                     Result := Create_Binary_Fixed_Point_Type
+                       (DI_Builder, Get_Possibly_Local_Name (TE), Name,
+                        Get_Debug_File_Node (Get_Source_File_Index (S)),
+                        Get_Physical_Line_Number (S), Get_Scope_For (TE),
+                        Size, Align, Is_Unsigned_Type (TE), -(+Denom));
                   else
-                     Result := Create_Decimal_Fixed_Point_Type (DI_Builder,
-                        Name, Size, Align, Is_Unsigned_Type (TE), -(+Denom));
+                     Result := Create_Decimal_Fixed_Point_Type
+                       (DI_Builder, Get_Possibly_Local_Name (TE), Name,
+                        Get_Debug_File_Node (Get_Source_File_Index (S)),
+                        Get_Physical_Line_Number (S), Get_Scope_For (TE),
+                        Size, Align, Is_Unsigned_Type (TE), -(+Denom));
                   end if;
                end;
             else
-               Result := Create_Rational_Fixed_Point_Type (DI_Builder,
-                  Name, Size, Align, Is_Unsigned_Type (TE),
-                  Constant_As_Metadata (Norm_Num (Small)),
-                  Constant_As_Metadata (Norm_Den (Small)));
+               Result := Create_Rational_Fixed_Point_Type (
+                 DI_Builder, Get_Possibly_Local_Name (TE), Name,
+                 Get_Debug_File_Node (Get_Source_File_Index (S)),
+                 Get_Physical_Line_Number (S), Get_Scope_For (TE),
+                 Size, Align, Is_Unsigned_Type (TE),
+                 Constant_As_Metadata (Norm_Num (Small)),
+                 Constant_As_Metadata (Norm_Den (Small)));
             end if;
          end Fixed_Point;
 
          when Float_Kind =>
-            Result := DI_Create_Basic_Type (Name, Size, DW_ATE_Float,
-                                            DI_Flag_Zero);
+            Result := Create_Basic_Type
+              (DI_Builder, Get_Possibly_Local_Name (TE), Name,
+               Get_Debug_File_Node (Get_Source_File_Index (S)),
+               Get_Physical_Line_Number (S), Get_Scope_For (TE),
+               Size, DW_ATE_Float, DI_Flag_Zero);
 
          --  For access types, handle fat pointer specially. Otherwise,
          --  get the type info for what this points to. If we have
@@ -1265,12 +1443,18 @@ package body GNATLLVM.DebugInfo is
                   or Etype (TE) = Standard_Wide_Character
                   or Etype (TE) = Standard_Wide_Wide_Character
                then
-                  Result := DI_Create_Basic_Type
-                    (Name, Size, DW_ATE_Unsigned_Char, DI_Flag_Zero);
+                  Result := Create_Basic_Type
+                    (DI_Builder, Get_Possibly_Local_Name (TE), Name,
+                     Get_Debug_File_Node (Get_Source_File_Index (S)),
+                     Get_Physical_Line_Number (S), Get_Scope_For (TE),
+                     Size, DW_ATE_Unsigned_Char, DI_Flag_Zero);
 
                elsif TE = Standard_Boolean then
-                  Result := DI_Create_Basic_Type
-                    (Name, Size, DW_ATE_Boolean, DI_Flag_Zero);
+                  Result := Create_Basic_Type
+                    (DI_Builder, Get_Possibly_Local_Name (TE), Name,
+                     Get_Debug_File_Node (Get_Source_File_Index (S)),
+                     Get_Physical_Line_Number (S), Get_Scope_For (TE),
+                     Size, DW_ATE_Boolean, DI_Flag_Zero);
 
                else
                   declare
@@ -1285,18 +1469,31 @@ package body GNATLLVM.DebugInfo is
 
                      Member : Opt_E_Enumeration_Literal_Id;
 
+                     --  This type does not need a scope.  It also
+                     --  does not need a name but some versions of
+                     --  LLVM require one.  Technically in DWARF an
+                     --  enumeration type does not need a base type,
+                     --  but providing one makes it possible for gdb
+                     --  to handle the sign correctly.
+                     Base_Type : constant Metadata_T :=
+                       DI_Create_Basic_Type ((if DI_Nameless_Basic_Types
+                                              then ""
+                                              else "__gnat_llvm_base_type"),
+                                             Size,
+                                             (if Is_Unsigned_Type (TE)
+                                              then DW_ATE_Unsigned
+                                              else DW_ATE_Signed),
+                                             DI_Flag_Zero);
+
                   begin
                      Member := First_Literal (TE);
                      while Present (Member) loop
                         declare
                            UI  : constant Uint       :=
                              Enumeration_Rep (Member);
-                           Val : constant LLI        :=
-                             Const_Int_Get_S_Ext_Value
-                                (Const_Int (Int_Ty (Uint_64), UI));
                            MD  : constant Metadata_T :=
-                             DI_Create_Enumerator (Get_Name (Member), Val,
-                                                   UI >= 0);
+                             DI_Create_Enumerator
+                               (Get_Unqualified_Name (Member), UI);
 
                         begin
                            Member_Table.Append (MD);
@@ -1313,10 +1510,11 @@ package body GNATLLVM.DebugInfo is
                         end loop;
 
                         Result := DI_Create_Enumeration_Type
-                          (Get_Scope_For (TE), Get_Possibly_Local_Name (TE),
+                          (Get_Scope_For (TE),
+                           Get_Possibly_Local_Name (TE),
                            Get_Debug_File_Node (Get_Source_File_Index (S)),
                            Get_Physical_Line_Number (S), Size, Align, Members,
-                           No_Metadata_T);
+                           Base_Type);
                      end;
                   end;
                end if;
@@ -1357,6 +1555,9 @@ package body GNATLLVM.DebugInfo is
       elsif R = Thin_Pointer then
          return MD;
 
+      elsif R = Fat_Pointer then
+         return Create_Fat_Pointer_Type_Data_From_Array (GT, MD);
+
       --  Handle bounds and bounds and data relationships, but don't deal
       --  with PATs because we can't easily get the bounds and the info
       --  wouldn't be correct anyway.
@@ -1375,6 +1576,105 @@ package body GNATLLVM.DebugInfo is
       end if;
    end Create_Type_Data;
 
+   --------------------------------
+   -- Create_Constant_Debug_Data --
+   --------------------------------
+
+   procedure Create_Constant_Debug_Data (E : Entity_Id; V : GL_Value)
+   is
+      GT        : constant GL_Type    := Related_Type (V);
+      Type_Data : constant Metadata_T := Create_Type_Data (V);
+      Name      : constant String     :=
+        (if   Emit_Debug_Info
+         then Get_Unqualified_Name (E)
+         else "");
+      Full_Name : constant String :=
+        (if   Emit_Debug_Info
+         then Get_Name (E)
+         else "");
+      Ext_Name  : constant String     := Get_Ext_Name (E);
+      S         : constant Source_Ptr := Sloc         (E);
+
+   begin
+      --  When emitting C we do not want to make a new global constant
+      --  here.
+      if Emit_Debug_Info and then not Emit_C and then Present (Type_Data)
+      then
+         declare
+            MD : constant Metadata_T :=
+              DI_Create_Global_Variable_Expression
+                (Get_Scope_For (E), Name,
+                 (if Ext_Name = Full_Name then "" else Ext_Name),
+                 Get_Debug_File_Node (Get_Source_File_Index (S)),
+                 Get_Physical_Line_Number (S), Type_Data, False, Empty_DI_Expr,
+                 No_Metadata_T, Get_Type_Alignment (GT));
+            Var : constant GL_Value := Make_Global_Constant (V);
+         begin
+            Set_Debug_Metadata
+              (E, DI_Global_Variable_Expression_Get_Variable (MD));
+            Global_Set_Metadata (+Var, 0, MD);
+         end;
+      end if;
+   end Create_Constant_Debug_Data;
+
+   --------------------------------
+   -- Create_Renaming_Debug_Data --
+   --------------------------------
+
+   procedure Create_Renaming_Debug_Data (E : Entity_Id; GT : GL_Type) is
+      Type_Data : constant Metadata_T := Create_Type_Data (GT);
+      Name      : constant String     := Get_Name (E);
+      S         : constant Source_Ptr := Sloc (E);
+   begin
+      if Emit_Debug_Info and then not Emit_C and then Present (Type_Data) then
+         --  gdb checks the "location class" of the variable created
+         --  this way; so while the value of the variable does not
+         --  matter, emitting a constant here will not work, but
+         --  emitting an optimized-out variable will.
+         Discard
+           (DI_Create_Global_Variable_Expression
+             (Get_Scope_For (E), Name, "",
+              Get_Debug_File_Node (Get_Source_File_Index (S)),
+              Get_Physical_Line_Number (S), Type_Data, True, Empty_DI_Expr,
+              No_Metadata_T, 0));
+      end if;
+   end Create_Renaming_Debug_Data;
+
+   ------------------------------
+   -- Declared_In_Package_Body --
+   ------------------------------
+
+   function Declared_In_Package_Body (E : Entity_Id) return Boolean is
+      N : Node_Id := Declaration_Node (E);
+
+   begin
+      --  Newer front ends have an entity flag of this name; the one we are
+      --  built with doesn't, so find out from the tree. Note that the Scope
+      --  of an entity declared in a package body is the package spec.
+
+      if Present (N) then
+         N := Parent (N);
+      end if;
+
+      while Present (N) loop
+         case Nkind (N) is
+            when N_Package_Body =>
+               return True;
+
+            when N_Package_Specification | N_Subprogram_Body
+               | N_Task_Body | N_Protected_Body | N_Entry_Body
+               | N_Block_Statement | N_Compilation_Unit
+            =>
+               return False;
+
+            when others =>
+               N := Parent (N);
+         end case;
+      end loop;
+
+      return False;
+   end Declared_In_Package_Body;
+
    ---------------------------------------
    -- Create_Global_Variable_Debug_Data --
    ---------------------------------------
@@ -1383,29 +1683,50 @@ package body GNATLLVM.DebugInfo is
    is
       GT        : constant GL_Type    := Related_Type (V);
       Type_Data : constant Metadata_T := Create_Type_Data (V);
-      Name      : constant String     := Get_Name     (E);
+      Name      : constant String     :=
+        (if   Emit_Debug_Info
+         then Get_Unqualified_Name (E)
+         else "");
+      Full_Name : constant String :=
+        (if   Emit_Debug_Info
+         then Get_Name (E)
+         else "");
       Ext_Name  : constant String     := Get_Ext_Name (E);
       S         : constant Source_Ptr := Sloc         (E);
+      Var_Data  : constant Metadata_T := Get_Debug_Metadata (E);
+      MD        : Metadata_T := No_Metadata_T;
 
    begin
-      --  For globals, we only do something if it's not imported
-
       if Emit_Debug_Info and then Present (Type_Data)
-        and then Is_A_Global_Variable (V) and then not Is_Imported (E)
+         and then Is_A_Global_Variable (V)
+         and then No (Var_Data)
       then
-         declare
-            MD : constant Metadata_T :=
+         if Is_Imported (E) then
+            --  Only emit an import if it appeared in the source.
+            if Comes_From_Source (E) then
+               MD := Create_Global_Variable_Declaration
+                 (DI_Builder, Get_Scope_For (E), Name,
+                  (if Ext_Name = Full_Name then "" else Ext_Name),
+                  Get_Debug_File_Node (Get_Source_File_Index (S)),
+                  Get_Physical_Line_Number (S), Type_Data,
+                  Declared_In_Package_Body (E), Empty_DI_Expr,
+                  No_Metadata_T, Get_Type_Alignment (GT));
+            end if;
+         else
+            MD :=
               DI_Create_Global_Variable_Expression
-                (Debug_Compile_Unit, Name,
-                 (if Ext_Name = Name then "" else Ext_Name),
+                (Get_Scope_For (E), Name,
+                 (if Ext_Name = Full_Name then "" else Ext_Name),
                  Get_Debug_File_Node (Get_Source_File_Index (S)),
-                 Get_Physical_Line_Number (S), Type_Data, False, Empty_DI_Expr,
+                 Get_Physical_Line_Number (S), Type_Data,
+                 Declared_In_Package_Body (E), Empty_DI_Expr,
                  No_Metadata_T, Get_Type_Alignment (GT));
-         begin
+            Global_Set_Metadata (+V, 0, MD);
+         end if;
+         if Present (MD) then
             Set_Debug_Metadata
               (E, DI_Global_Variable_Expression_Get_Variable (MD));
-            Global_Set_Metadata (+V, 0, MD);
-         end;
+         end if;
       end if;
    end Create_Global_Variable_Debug_Data;
 
@@ -1418,7 +1739,8 @@ package body GNATLLVM.DebugInfo is
    is
       GT        : constant GL_Type    := Default_GL_Type (Etype (E));
       Type_Data : constant Metadata_T := Create_Type_Data (GT);
-      Name      : constant String     := Get_Name     (E);
+      Name      : constant String     := Get_Unqualified_Name (E);
+      Full_Name : constant String     := Get_Name (E);
       Ext_Name  : constant String     := Get_Ext_Name (E);
       S         : constant Source_Ptr := Sloc         (E);
       MD : Metadata_T;
@@ -1428,10 +1750,11 @@ package body GNATLLVM.DebugInfo is
       pragma Assert (Present (Type_Data));
 
       MD := Create_Global_Variable_Declaration
-        (DI_Builder, Debug_Compile_Unit, Name,
-         (if Ext_Name = Name then "" else Ext_Name),
+        (DI_Builder, Get_Scope_For (E), Name,
+         (if Ext_Name = Full_Name then "" else Ext_Name),
          Get_Debug_File_Node (Get_Source_File_Index (S)),
-         Get_Physical_Line_Number (S), Type_Data, False, Empty_DI_Expr,
+         Get_Physical_Line_Number (S), Type_Data,
+         Declared_In_Package_Body (E), Empty_DI_Expr,
          No_Metadata_T, Get_Type_Alignment (GT));
       MD := DI_Global_Variable_Expression_Get_Variable (MD);
       Set_Debug_Metadata (E, MD);
@@ -1464,7 +1787,7 @@ package body GNATLLVM.DebugInfo is
                  DI_Create_Auto_Variable
                  (Current_Debug_Scope, Name,
                   Get_Debug_File_Node (Get_Source_File_Index (Sloc (E))),
-                  Get_Physical_Line_Number (Sloc (E)), Type_Data, False,
+                  Get_Physical_Line_Number (Sloc (E)), Type_Data, True,
                   Flags, Get_Type_Alignment (GT));
 
             else
@@ -1473,7 +1796,7 @@ package body GNATLLVM.DebugInfo is
                  (Current_Debug_Scope, Name, Arg_Num,
                   Get_Debug_File_Node (Get_Source_File_Index (Sloc (E))),
                   Get_Physical_Line_Number (Sloc (E)),
-                  Type_Data, False, Flags);
+                  Type_Data, True, Flags);
             end if;
             Set_Debug_Metadata (E, Var_Data);
          end if;
@@ -1488,6 +1811,10 @@ package body GNATLLVM.DebugInfo is
                           (V, Var_Data, Empty_DI_Expr,
                            Create_Location (E), Get_Insert_Block));
             end if;
+         elsif Relationship (V) = Fat_Pointer then
+            Discard (DI_Builder_Insert_Dbg_Value_At_End
+              (V, Var_Data, Empty_DI_Expr,
+               Create_Location (E), Get_Insert_Block));
          else
             Discard (DI_Builder_Insert_Declare_At_End
                        (V, Var_Data, Empty_DI_Expr,
@@ -1514,16 +1841,31 @@ package body GNATLLVM.DebugInfo is
       end if;
    end Add_Label_Debug_Info;
 
-   procedure Import_Module (N : Node_Id) is
-      E     : constant Entity_Id   := Entity (Name (N));
-      S     : constant Source_Ptr  := Sloc (N);
-      Name  : constant String      := Get_Name (E);
+   -------------------
+   -- Import_Module --
+   -------------------
+
+   procedure Import_Module (E : Entity_Id; N : Node_Id;
+                            Name : Entity_Id := Empty) is
    begin
       if Emit_Debug_Info then
-         Create_Import_Declarations
-           (DI_Builder, Name, Debug_Compile_Unit,
-            Get_Debug_File_Node (Get_Source_File_Index (S)),
-            Get_Logical_Line_Number (S));
+         declare
+            S     : constant Source_Ptr  := Sloc (N);
+            --  Normally we do not create a package for Standard.
+            --  However, in the specific case of a rename of Standard,
+            --  we must, so that the renaming has some target.
+            M     : constant Metadata_T  := Get_Module (E, True);
+            Unused : constant Metadata_T :=
+              DI_Create_Imported_Declaration
+                (Get_Scope_For (E), M,
+                 Get_Debug_File_Node (Get_Source_File_Index (S)),
+                 Get_Logical_Line_Number (S),
+                 (if Present (Name)
+                  then Get_Unqualified_Name (Name)
+                  else ""));
+         begin
+            null;
+         end;
       end if;
    end Import_Module;
 

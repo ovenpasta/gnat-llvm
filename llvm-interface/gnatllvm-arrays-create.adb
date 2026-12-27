@@ -216,7 +216,7 @@ package body GNATLLVM.Arrays.Create is
             Val : LLI;
 
          begin
-            if Is_A_Constant_Int (V) then
+            if Is_A_Constant_Int (V) and then Fits_In_LLI (V) then
                Val := +V;
 
                if Val in LLI (Int'First) .. LLI (Int'Last) then
@@ -320,7 +320,8 @@ package body GNATLLVM.Arrays.Create is
         (if   Ekind (A_TE) = E_String_Literal_Subtype
          then 1 else Number_Dimensions (A_TE) - 1);
       Total_Size        : GL_Value              :=
-        (if This_Nonnative then Size_Const_Null else Get_Type_Size (Comp_GT));
+        (if   This_Nonnative then Size_Const_Null
+         else Get_Type_Size_In_Bytes (Comp_GT));
       Field_Index       : Nat                   := 0;
       Dim_Infos         : Dim_Info_Array (0 .. Last_Dim);
       First_Info        : Array_Info_Id;
@@ -396,13 +397,13 @@ package body GNATLLVM.Arrays.Create is
                             and then Is_Bit_Packed_Array
                                        (Original_Array_Type (TE)))
                  or else (FLB and then FLB_Known_Not_Superflat (Index)));
-
             --  We have to be careful here and flag the type of the index
             --  from that of the base type since we can have index ranges
             --  that are outside the base type if the subtype is superflat
             --  (see C37172C). We also need to record the subtype of the
             --  index as it appears in the base array type since that's
             --  what's used to compute the min/max sizes of objects.
+
             LB_Uint   : constant Uint    := Dim_Info.Low.Cnst;
             HB_Uint   : constant Uint    := Dim_Info.High.Cnst;
             Idx_Const : constant Boolean :=

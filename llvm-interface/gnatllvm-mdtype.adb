@@ -18,6 +18,8 @@
 with Output; use Output;
 with Table;  use Table;
 
+with GNAT.HTable; use GNAT.HTable;
+
 with GNATLLVM.Types; use GNATLLVM.Types;
 with GNATLLVM.Utils; use GNATLLVM.Utils;
 
@@ -86,9 +88,6 @@ package body GNATLLVM.MDType is
       Cont_Type      : MD_Type := No_MD_Type;
       --  If Present, the continuation of this type
 
-      Hash_Link      : MD_Type := No_MD_Type;
-      --  The next MD_Type in the hash chain, if Present
-
       Name           : Name_Id := No_Name;
       --  The name of this type or field (for continuation)
 
@@ -148,13 +147,7 @@ package body GNATLLVM.MDType is
       Table_Increment      => 20,
       Table_Name           => "MD_Types");
 
-   type MD_Hash_Type is mod 2 ** 32;
-   Hash_Num : constant MD_Hash_Type := 4093;
-   subtype Hash_Index_Type is MD_Hash_Type range 0 .. Hash_Num - 1;
-
-   Hash_Table : array (Hash_Index_Type) of MD_Type := (others => No_MD_Type);
-
-   function Hash (Info : MD_Type_Info) return Hash_Index_Type;
+   function Hash (Info : MD_Type_Info) return Header_Num;
 
    function MD_Find
      (Info : MD_Type_Info; Create : Boolean := True) return MD_Type
@@ -166,14 +159,6 @@ package body GNATLLVM.MDType is
           Post => Is_Integer (Set_Type_Sign'Result)
                   and then Is_Signed (Set_Type_Sign'Result) = Sign;
    --  Make a version of MD that has the requested signedness
-
-   procedure Insert_MD (MD : MD_Type)
-     with Pre  => No (MD_Find (MD_Types.Table (MD), Create => False)),
-          Post => MD_Find (MD_Types.Table (MD), Create => False) = MD;
-   procedure Remove_MD (MD : MD_Type)
-     with Pre  => MD_Find (MD_Types.Table (MD), Create => False) = MD,
-          Post => No (MD_Find (MD_Types.Table (MD), Create => False));
-   --  Insert or remove MD from the hash table
 
    --  Here are the internal accessors for MD_Type components
 
@@ -231,21 +216,29 @@ package body GNATLLVM.MDType is
           Post => LLVM_Type (MD) = T, Inline;
    --  Set the LLVM_Type of MD to T
 
+   package MD_Table is new Simple_HTable
+     (Header_Num => Header_Num,
+      Key        => MD_Type_Info,
+      Element    => MD_Type,
+      No_Element => No_MD_Type,
+      Hash       => Hash,
+      Equal      => "=");
+
    --  We need to map a struct name to an MD_Type so that when we see
    --  a struct of that name in the LLVM IR, we can map it to the
    --  corresponding MD_Type. This is required to preserve field names.
 
-   function Hash_Name_Id (Name : Name_Id) return Hash_Type is
-     (Hash_Type'Mod (Name))
+   function Hash (Name : Name_Id) return Header_Num is
+     (Header_Num (Standard.Integer (Name) mod Header_Max))
      with Pre => Present (Name);
 
-   package Name_To_MD_Type_Map is new Ada.Containers.Hashed_Maps
-     (Key_Type        => Name_Id,
-      Element_Type    => MD_Type,
-      Hash            => Hash_Name_Id,
-      Equivalent_Keys => "=");
-
-   Name_Map : Name_To_MD_Type_Map.Map;
+   package Name_To_MD_Map is new Simple_HTable
+     (Header_Num => Header_Num,
+      Key        => Name_Id,
+      Element    => MD_Type,
+      No_Element => No_MD_Type,
+      Hash       => Hash,
+      Equal      => "=");
 
    ---------------------------
    -- Check_Types_Identical --
@@ -292,17 +285,17 @@ package body GNATLLVM.MDType is
    -- Hash --
    ----------
 
-   function Hash (Info : MD_Type_Info) return Hash_Index_Type is
-     ((MD_Hash_Type (MD_Kind'Pos (Info.Kind)) +
-       MD_Hash_Type ((Info.Name - Names_Low_Bound) * 11) +
-       MD_Hash_Type (Info.Count * 3) +
-       MD_Hash_Type ((Info.Related_Type - MD_Type'First) * 5) +
-       MD_Hash_Type ((Info.Cont_Type - MD_Type'First) * 7) +
-       MD_Hash_Type (Info.Entity * 41) +
-       MD_Hash_Type (Boolean'Pos (Info.Is_Volatile) * 1283) +
-       MD_Hash_Type (Boolean'Pos (Info.Flag) * 2039) +
-       MD_Hash_Type (Boolean'Pos (Info.Flag2) * 2797))
-      mod Hash_Num);
+   function Hash (Info : MD_Type_Info) return Header_Num is
+     (Header_Num ((Natural (MD_Kind'Pos (Info.Kind)) +
+                   Natural (((Info.Name - Names_Low_Bound) * 11)) +
+                   Natural ((Info.Count mod Header_Max) * 3) +
+                   Natural ((Info.Related_Type - MD_Type'First) * 5) +
+                   Natural ((Info.Cont_Type - MD_Type'First) * 7) +
+                   Natural (Info.Entity * 41) +
+                   Natural (Boolean'Pos (Info.Is_Volatile) * 1283) +
+                   Natural (Boolean'Pos (Info.Flag) * 2039) +
+                   Natural (Boolean'Pos (Info.Flag2) * 2797))
+                  mod Header_Max));
 
    ---------
    -- "=" --
@@ -316,9 +309,9 @@ package body GNATLLVM.MDType is
       and then Info1.Entity = Info2.Entity
       and then Info1.Is_Volatile = Info2.Is_Volatile
       and then Info1.Flag = Info2.Flag and then Info1.Flag2 = Info2.Flag2);
-   --  Note that we don't want to compare Hash_Link and LLVM_Type because
-   --  we want to know that the types are structually the same and those
-   --  fields don't relate to the structure.
+   --  Note that we don't want to compare LLVM_Type because we want to know
+   --  that the types are structually the same and that field doesn't
+   --  relate to the structure.
 
    -------------------
    -- Set_LLVM_Type --
@@ -606,117 +599,23 @@ package body GNATLLVM.MDType is
    -------------
 
    function MD_Find
-     (Info : MD_Type_Info; Create : Boolean := True) return MD_Type
-   is
-      Hash_Index : constant Hash_Index_Type := Hash (Info);
-      New_Id     : MD_Type                  := Hash_Table (Hash_Index);
-      Prev_Id    : MD_Type                  := New_Id;
+     (Info : MD_Type_Info; Create : Boolean := True) return MD_Type is
 
    begin
-      --  If we're creating a new type, there must not have been a
-      --  leftover Hash_Link.
+      return MD : MD_Type := MD_Table.Get (Info) do
 
-      pragma Assert (not Create or else No (Info.Hash_Link));
+         --  If we've never seen this type before, create the new type if
+         --  requested.
 
-      --  If we've never seen this hash code before, create the new type
-      --  if requested.
-
-      if No (New_Id) then
-         if Create then
-            MD_Types.Append (Info);
-            New_Id := MD_Types.Last;
-            Hash_Table (Hash_Index) := New_Id;
+         if No (MD) then
+            if Create then
+               MD_Types.Append (Info);
+               MD := MD_Types.Last;
+               MD_Table.Set (Info, MD);
+            end if;
          end if;
-
-         return New_Id;
-      end if;
-
-      --  Otherwise skip to the end of the clash list
-
-      while Present (New_Id) loop
-         if MD_Types.Table (New_Id) = Info then
-            return New_Id;
-         end if;
-
-         Prev_Id := New_Id;
-         New_Id  := MD_Types.Table (Prev_Id).Hash_Link;
-      end loop;
-
-      --  Finally, create the type if requested
-
-      if Create then
-         MD_Types.Append (Info);
-         New_Id := MD_Types.Last;
-         MD_Types.Table (Prev_Id).Hash_Link := New_Id;
-      end if;
-
-      return New_Id;
+      end return;
    end MD_Find;
-
-   ---------------
-   -- Insert_MD --
-   ---------------
-
-   procedure Insert_MD (MD : MD_Type) is
-      Info       : constant MD_Type_Info    := MD_Types.Table (MD);
-      Hash_Index : constant Hash_Index_Type := Hash (Info);
-      New_Id     : MD_Type                  := Hash_Table (Hash_Index);
-      Prev_Id    : MD_Type                  := New_Id;
-
-   begin
-      pragma Assert (No (Info.Hash_Link));
-
-      --  If we don't have a match for this hash, we're it
-
-      if No (New_Id) then
-         Hash_Table (Hash_Index) := MD;
-         return;
-      end if;
-
-      --  Otherwise, add us to the end of the chain. We've already
-      --  verified in the precondition that we're not in the chain.
-
-      while Present (New_Id) loop
-         Prev_Id := New_Id;
-         New_Id  := MD_Types.Table (Prev_Id).Hash_Link;
-      end loop;
-
-      MD_Types.Table (Prev_Id).Hash_Link := MD;
-   end Insert_MD;
-
-   ---------------
-   -- Remove_MD --
-   ---------------
-
-   procedure Remove_MD (MD : MD_Type) is
-      Info       : constant MD_Type_Info    := MD_Types.Table (MD);
-      Hash_Index : constant Hash_Index_Type := Hash (Info);
-      Next_Id    : constant MD_Type         := Info.Hash_Link;
-      New_Id     : MD_Type                  := Hash_Table (Hash_Index);
-
-   begin
-      --  Clear the link from our entry. We've saved it above.
-
-      MD_Types.Table (MD).Hash_Link := No_MD_Type;
-
-      --  If we're the head of the chain, point it to our next, if any
-
-      if New_Id = MD then
-         Hash_Table (Hash_Index) := Next_Id;
-         return;
-      end if;
-
-      --  Otherwise, remove ourselves from the chain
-
-      while Present (New_Id) loop
-         if MD_Types.Table (New_Id).Hash_Link = MD then
-            MD_Types.Table (New_Id).Hash_Link := Next_Id;
-            return;
-         end if;
-
-         New_Id := MD_Types.Table (New_Id).Hash_Link;
-      end loop;
-   end Remove_MD;
 
    -------------
    -- Void_Ty --
@@ -748,9 +647,8 @@ package body GNATLLVM.MDType is
       Info : MD_Type_Info := MD_Types.Table (MD);
 
    begin
-      Info.Kind      := Integer;
-      Info.Flag      := not Sign;
-      Info.Hash_Link := No_MD_Type;
+      Info.Kind := Integer;
+      Info.Flag := not Sign;
       return MD_Find (Info);
    end Set_Type_Sign;
 
@@ -784,9 +682,9 @@ package body GNATLLVM.MDType is
       Space     : Nat := Address_Space) return MD_Type
    is
       (MD_Find ((Kind        => Pointer,
-                Related_Type => Elem_Type,
-                Count        => Space,
-                others       => <>)));
+                 Related_Type => Elem_Type,
+                 Count        => Space,
+                 others       => <>)));
 
    ----------------
    -- Array_Type --
@@ -796,6 +694,7 @@ package body GNATLLVM.MDType is
      (MD_Find ((Kind         => Array_Type,
                 Count        => Count,
                 Related_Type => Elem_Type,
+                Is_Volatile  => Is_Volatile (Elem_Type),
                 others       => <>)));
 
    -----------------------
@@ -845,8 +744,8 @@ package body GNATLLVM.MDType is
       --  If we have a name, create a linkage from the name to this MD,
       --  unless one already exists.
 
-      if Present (Name) and then not Name_Map.Contains (Name) then
-         Name_Map.Insert (Name, MD);
+      if Present (Name) and then No (Name_To_MD_Map.Get (Name)) then
+         Name_To_MD_Map.Set (Name, MD);
       end if;
 
       return MD;
@@ -902,8 +801,10 @@ package body GNATLLVM.MDType is
       Prev : MD_Type := No_MD_Type;
 
    begin
+      --  Remove the dummy version from the table before making a
+      --  new entry.
 
-      Remove_MD (MD);
+      MD_Table.Remove (MD_Types.Table (MD));
 
       --  We build continuation type records in reverse order and point the
       --  actual type to the first of them (the last we create).
@@ -930,8 +831,8 @@ package body GNATLLVM.MDType is
       --  If this matches something already in the table, we have a problem.
       --  Otherwise, insert it.
 
-      pragma Assert (No (MD_Find (MD_Types.Table (MD), Create => False)));
-      Insert_MD (MD);
+      pragma Assert (No (MD_Table.Get (MD_Types.Table (MD))));
+      MD_Table.Set (MD_Types.Table (MD), MD);
    end Struct_Set_Body_Internal;
 
    -------------------------
@@ -950,8 +851,8 @@ package body GNATLLVM.MDType is
       --  Create a linkage from the name to this MD, unless one
       --  already exists.
 
-      if  not Name_Map.Contains (Name) then
-         Name_Map.Insert (Name, MD);
+      if  not No (Name_To_MD_Map.Get (Name)) then
+         Name_To_MD_Map.Set (Name, MD);
       end if;
 
       return MD;
@@ -1013,7 +914,6 @@ package body GNATLLVM.MDType is
       Info : MD_Type_Info := MD_Types.Table (MD);
 
    begin
-      Info.Hash_Link    := No_MD_Type;
       Info.Related_Type := Return_MD;
       return MD_Find (Info);
    end Update_Fn_Ty_Return;
@@ -1047,8 +947,7 @@ package body GNATLLVM.MDType is
       Info : MD_Type_Info := MD_Types.Table (MD);
 
    begin
-      Info.Name      := New_Name;
-      Info.Hash_Link := No_MD_Type;
+      Info.Name := New_Name;
       return MD_Find (Info);
    end Set_Type_Name;
 
@@ -1065,7 +964,6 @@ package body GNATLLVM.MDType is
          return MD;
       else
          Info.Is_Volatile := B;
-         Info.Hash_Link   := No_MD_Type;
          return MD_Find (Info);
       end if;
    end Make_Volatile;
@@ -1074,7 +972,7 @@ package body GNATLLVM.MDType is
    -- Make_Volatile --
    -------------------
 
-   procedure Make_Volatile (MD : in out MD_Type; B : Boolean := False) is
+   procedure Make_Volatile (MD : in out MD_Type; B : Boolean := True) is
    begin
       MD := Make_Volatile (MD, B);
    end Make_Volatile;
@@ -1084,18 +982,12 @@ package body GNATLLVM.MDType is
    ------------------------------
 
    procedure Struct_Set_Body_Internal (MD : MD_Type) is
-      UID   : constant Unique_Id :=
-        (if Has_Fields (MD) then New_Unique_Id else No_Unique_Id);
       C_MD  : MD_Type := Continuation_Type (MD);
       Typs  : Type_Array (1 .. Element_Count (MD));
 
    begin
       for J in Typs'Range loop
          Typs (J) := +Related (C_MD);
-         C_Set_Field_Info (UID, J - Typs'First, MD_Name (C_MD),
-                           Is_Padding  => Flag (C_MD),
-                           Is_Bitfield => Flag2 (C_MD),
-                           Entity      => MD_Entity (C_MD));
          C_MD := Continuation_Type (C_MD);
       end loop;
 
@@ -1113,8 +1005,6 @@ package body GNATLLVM.MDType is
          Struct_Set_Body (LLVM_Type (MD), Typs'Address, Typs'Length,
                           Is_Packed (MD));
       end if;
-
-      C_Set_Struct (UID, LLVM_Type (MD));
    end Struct_Set_Body_Internal;
 
    ------------------
@@ -1239,7 +1129,7 @@ package body GNATLLVM.MDType is
 
       case Get_Type_Kind (T) is
          when Integer_Type_Kind =>
-            return Int_Ty (Nat (Get_Scalar_Bit_Size (T)), Unknown => True);
+            return Int_Ty (Get_Scalar_Size (T), Unknown => True);
 
          when Float_Type_Kind =>
             return Float_Ty (32);
@@ -1259,20 +1149,28 @@ package body GNATLLVM.MDType is
 
          when Struct_Type_Kind =>
             declare
-               Num_Elts : constant Nat     :=
+               Num_Elts   : constant Nat     :=
                  Nat (Count_Struct_Element_Types (T));
-               Name_Str : constant String  := Get_Struct_Name (T);
-               Name     : constant Name_Id :=
+               Name_Str   : constant String  := Get_Struct_Name (T);
+               Name       : constant Name_Id :=
                  (if   Name_Str'Length = 0 then No_Name
                   else Name_Find (Name_Str));
-               Types    : Type_Array (1 .. Num_Elts);
-               MDs      : MD_Type_Array (1 .. Num_Elts);
+               Types      : Type_Array (1 .. Num_Elts);
+               MDs        : MD_Type_Array (1 .. Num_Elts);
+
             begin
                --  If we have a name and we've previously made an MD_Type
                --  for this name, use it.
 
-               if Present (Name) and then Name_Map.Contains (Name) then
-                  return Name_Map.Element (Name);
+               if Present (Name) then
+                  declare
+                     Result : constant MD_Type := Name_To_MD_Map.Get (Name);
+
+                  begin
+                     if Present (Result) then
+                        return Result;
+                     end if;
+                  end;
                end if;
 
                --  Otherwise, build the type
@@ -1320,12 +1218,19 @@ package body GNATLLVM.MDType is
    function Get_Type_Size (MD : MD_Type) return ULL is
      (Get_Type_Size (Type_T'(+MD)));
 
-   -------------------------
-   -- Get_Scalar_Bit_Size --
-   -------------------------
+   ----------------------------
+   -- Get_Type_Size_In_Bytes --
+   ----------------------------
 
-   function Get_Scalar_Bit_Size (MD : MD_Type) return ULL is
-     (Get_Scalar_Bit_Size (Type_T'(+MD)));
+   function Get_Type_Size_In_Bytes (MD : MD_Type) return ULL is
+     (Get_Type_Size_In_Bytes (Type_T'(+MD)));
+
+   ---------------------
+   -- Get_Scalar_Size --
+   ---------------------
+
+   function Get_Scalar_Size (MD : MD_Type) return Nat is
+     (Get_Scalar_Size (Type_T'(+MD)));
 
    ------------------------
    -- Get_Type_Alignment --
@@ -1333,6 +1238,13 @@ package body GNATLLVM.MDType is
 
    function Get_Type_Alignment (MD : MD_Type) return Nat is
      (Get_Type_Alignment (Type_T'(+MD)));
+
+   ---------------------------------
+   -- Get_Type_Alignment_In_Bytes --
+   ---------------------------------
+
+   function Get_Type_Alignment_In_Bytes (MD : MD_Type) return Nat is
+     (To_Bytes (Get_Type_Alignment (MD)));
 
    -------------------
    -- Contains_Void --

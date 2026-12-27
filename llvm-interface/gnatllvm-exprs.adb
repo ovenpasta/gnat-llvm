@@ -1,4 +1,3 @@
-
 ------------------------------------------------------------------------------
 --                             G N A T - L L V M                            --
 --                                                                          --
@@ -46,6 +45,8 @@ with GNATLLVM.Records;      use GNATLLVM.Records;
 with GNATLLVM.Subprograms;  use GNATLLVM.Subprograms;
 with GNATLLVM.Types;        use GNATLLVM.Types;
 with GNATLLVM.Utils;        use GNATLLVM.Utils;
+with GNATLLVM.Variables;    use GNATLLVM.Variables;
+with GNATLLVM.Wrapper;      use GNATLLVM.Wrapper;
 
 with CCG; use CCG;
 
@@ -111,7 +112,7 @@ package body GNATLLVM.Exprs is
          end;
       end loop;
 
-      Writeback_Stack.Set_Last (0);
+      Writeback_Stack.Clear;
    end Perform_Writebacks;
 
    ------------------
@@ -312,7 +313,7 @@ package body GNATLLVM.Exprs is
 
       elsif Is_Selected then
          declare
-            Fld  : constant Record_Field_Kind_Id := Entity (Selector_Name (N));
+            Fld  : constant Record_Field_Kind_Id := Selector_Field (N);
 
          begin
             --  If we want field processing for all fields or if this is a
@@ -376,24 +377,15 @@ package body GNATLLVM.Exprs is
             Elmt_GT : constant GL_Type           :=
               Full_Component_GL_Type (GT);
          begin
-            pragma Assert (Get_Type_Size (Type_Of (Elmt_GT)) = UBPU);
+               pragma Assert
+                 (Get_Type_Size_In_Bytes (Type_Of (Elmt_GT)) = ULL (1));
+
             V := Const_String (Index, Prim_GT);
          end;
 
          when N_Integer_Literal =>
 
-            --  On architectures with tagged pointers, we need to represent
-            --  addresses as pointers to preserve tags; consequently,
-            --  address literals also need to be pointers. The easiest way
-            --  to get one from an integer is to derive it from the null
-            --  pointer.
-
-            if Tagged_Pointers and then Is_Address (GT) then
-               V := Null_Derived_Ptr
-                 (Const_Int (Address_GL_Type, Intval (N)), GT);
-            else
-               V := Const_Int (Prim_GT, Intval (N));
-            end if;
+            V := Const_Int (Prim_GT, Intval (N));
 
          when N_Real_Literal =>
 
@@ -454,7 +446,7 @@ package body GNATLLVM.Exprs is
             --  is a byte, use Const_String to create the string. We can't
             --  use Name_Buffer here since it might overflow.
 
-            if ULL'(Get_Type_Size (Type_Of (Elmt_GT))) = 8 then
+            if Get_Type_Size_In_Bytes (Type_Of (Elmt_GT)) = ULL (1) then
                declare
                   Str : String_Access := new String (1 .. Integer (Length));
 
@@ -512,11 +504,10 @@ package body GNATLLVM.Exprs is
       RHS_GT     : constant GL_Type      := Full_GL_Type (RHS_Node);
       LHS_BT     : constant GL_Type      := Base_GL_Type (LHS_GT);
       RHS_BT     : constant GL_Type      := Base_GL_Type (RHS_GT);
-      LVal       :          GL_Value     :=
+      LVal       : constant GL_Value     :=
         Emit_Convert_Value (LHS_Node, LHS_BT);
-      RVal       :          GL_Value     :=
+      RVal       : constant GL_Value     :=
         Emit_Convert_Value (RHS_Node, RHS_BT);
-      Ptr        :          GL_Value     := No_GL_Value;
       FP         : constant Boolean      := Is_Floating_Point_Type (LHS_BT);
       Ovfl_Check : constant Boolean      := Do_Overflow_Check (N)
         and then not (Is_A_Constant_Int (LVal)
@@ -539,22 +530,6 @@ package body GNATLLVM.Exprs is
 
       if Decls_Only then
          return Emit_Undef (Full_GL_Type (N));
-      end if;
-
-      --  If we're doing arithmetic on tagged pointers, extract their
-      --  addresses, perform the computation, and then reassemble the
-      --  result pointer.
-
-      if Tagged_Pointers then
-         if Is_Address (RVal) then
-            Ptr  := RVal;
-            RVal := Get_Pointer_Address (RVal);
-         end if;
-
-         if Is_Address (LVal) then
-            Ptr  := LVal;
-            LVal := Get_Pointer_Address (LVal);
-         end if;
       end if;
 
       case Nkind (N) is
@@ -724,13 +699,6 @@ package body GNATLLVM.Exprs is
          begin
             Result := Build_Select (Need_Adjust, Which_Adjust, Result);
          end;
-      end if;
-
-      --  If this was an operation on tagged pointers, assemble the result
-      --  pointer using tags from (one of) the arguments.
-
-      if Present (Ptr) then
-         Result := Set_Pointer_Address (Ptr, Result);
       end if;
 
       return Result;
@@ -1249,7 +1217,7 @@ package body GNATLLVM.Exprs is
                function Elaborate_Type (N : Node_Id) return Traverse_Result is
                begin
                   if Nkind (N) in N_Has_Etype and then Present (Etype (N)) then
-                     Discard (Type_Of (Full_Etype (N)));
+                     Elaborate_Etype (N);
                   end if;
 
                   return OK;
@@ -1259,8 +1227,28 @@ package body GNATLLVM.Exprs is
                Scan (Expression (First (PAAs)));
             end;
 
-         when Pragma_Inspection_Point
-           | Pragma_Loop_Optimize
+         when Pragma_Inspection_Point =>
+            --  It only makes sense to do anything here if debug info
+            --  is being emitted. As in Gigi, do nothing at library level,
+            --  where the objects are all viewable anyway: the pragma isn't
+            --  in a subprogram there, and the front end gives the one
+            --  without arguments every object in scope as an argument.
+            if Emit_Debug_Info and then not Library_Level then
+               declare
+                  Item : Node_Id := First (PAAs);
+                  Val  : GL_Value;
+               begin
+                  while Present (Item) loop
+                     Val := Emit_Expression (Expression (Item));
+                     if Present (Val) then
+                        Create_Fake_Use (IR_Builder, Module, +Val);
+                     end if;
+                     Item := Next (Item);
+                  end loop;
+               end;
+            end if;
+
+         when Pragma_Loop_Optimize
            | Pragma_Warning_As_Error
            | Pragma_Warnings =>
             --  ??? These are the ones that Gigi supports and we may want
@@ -1339,14 +1327,17 @@ package body GNATLLVM.Exprs is
    function Emit_Attribute_Reference
      (N : N_Attribute_Reference_Id) return GL_Value
    is
-      Attr   : constant Attribute_Id := Get_Attribute_Id (Attribute_Name (N));
-      Pref   : constant N_Subexpr_Id := Prefix (N);
-      GT     : constant GL_Type      := Full_GL_Type (N);
-      V      : GL_Value              := No_GL_Value;
-      P_GT   : GL_Type               := Full_GL_Type (Pref);
-      Bits   : Uint;
-      Ret_UI : Uint;
-      Result : GL_Value;
+      Attr      : constant Attribute_Id :=
+        Get_Attribute_Id (Attribute_Name (N));
+      Pref      : constant N_Subexpr_Id := Prefix (N);
+      Is_A_Type : constant Boolean :=
+        Is_Entity_Name (Pref) and then Is_Type (Entity (Pref));
+      GT        : constant GL_Type      := Full_GL_Type (N);
+      V         : GL_Value              := No_GL_Value;
+      P_GT      : GL_Type               := Full_GL_Type (Pref);
+      Bits      : Uint;
+      Ret_UI    : Uint;
+      Result    : GL_Value;
 
    begin
       --  First see if this is something we can compute from annotations
@@ -1357,6 +1348,9 @@ package body GNATLLVM.Exprs is
       if Present (Ret_UI) then
          return Const_Int (GT, Ret_UI);
       end if;
+
+      --  Otherwise, compute the attribute. Note that we're required to
+      --  evaluate the prefix.
 
       case Attr is
          when Attribute_Access | Attribute_Unchecked_Access
@@ -1411,7 +1405,7 @@ package body GNATLLVM.Exprs is
             --  Now add in any bytes contains in the bit offset. Note that
             --  we're not rounding here: we want the address of the first bit.
 
-            return Address_Add (V, Const_Int (Address_GL_Type, Bits / BPU));
+            return V + Const_Int (Address_GL_Type, Bits / BPU);
 
          when Attribute_Pool_Address =>
 
@@ -1450,12 +1444,16 @@ package body GNATLLVM.Exprs is
             BT          : constant GL_Type := Base_GL_Type (P_GT);
             Dim         : constant Nat     :=
               (if   Present (Expressions (N))
-              then +Intval (First (Expressions (N))) - 1 else 0);
+               then +Intval (First (Expressions (N))) - 1 else 0);
             Array_Descr : GL_Value;
             Low, High   : GL_Value;
 
          begin
+            --  If this is of a scalar type, if must be the type, not
+            --  an object of the type.
+
             if Is_Scalar_Type (P_GT) then
+               pragma Assert (Is_A_Type);
                Low  := Emit_Convert_Value (Type_Low_Bound  (P_GT), BT);
                High := Emit_Convert_Value (Type_High_Bound (P_GT), BT);
 
@@ -1475,19 +1473,21 @@ package body GNATLLVM.Exprs is
                --  If what we're taking the prefix of is a type, we can't
                --  evaluate it as an expression.
 
-               if Is_Entity_Name (Pref) and then Is_Type (Entity (Pref)) then
+               if Is_A_Type then
                   Array_Descr := No_GL_Value;
                else
-                  Array_Descr := Emit_LValue (Pref);
+                  Array_Descr := Emit (Pref);
                   P_GT        := Related_Type (Array_Descr);
                end if;
 
                if Attr = Attribute_Length then
-                  V := Get_Array_Length (Full_Etype (P_GT), Dim, Array_Descr);
+                  V := Get_Array_Length
+                         (Full_Etype (P_GT), Dim, Array_Descr,
+                          For_Orig => Is_Bit_Packed_Array_Impl_Type (P_GT));
                else
                   V := Get_Array_Bound
-                    (P_GT, Dim, Attr = Attribute_First, Array_Descr,
-                     For_Orig => Is_Bit_Packed_Array_Impl_Type (P_GT));
+                         (P_GT, Dim, Attr = Attribute_First, Array_Descr,
+                          For_Orig => Is_Bit_Packed_Array_Impl_Type (P_GT));
                end if;
             else
                pragma Assert (Decls_Only);
@@ -1511,13 +1511,13 @@ package body GNATLLVM.Exprs is
             --  if any.
 
             if Nkind (Pref) = N_Identifier
-              and then Ekind (Entity (Pref)) in E_Discriminant | E_Component
+              and then Ekind (Entity (Pref)) in Record_Field_Kind
             then
                F   := Entity (Pref);
                Val := No_GL_Value;
             elsif Nkind (Pref) = N_Selected_Component then
-               F   := Entity (Selector_Name (Pref));
-               Val := Emit_LValue (Prefix (Pref));
+               F   := Selector_Field (Pref);
+               Val := Emit (Prefix (Pref));
             else
                pragma Assert (Attr = Attribute_Bit);
                return Const_Null (GT);
@@ -1529,7 +1529,7 @@ package body GNATLLVM.Exprs is
             if No (Position) then
                return Get_Undef (GT);
             else
-               Position := Position + Size_Const_Int (Field_Bit_Offset (F));
+               Position := Position + Bitsize_Const_Int (Field_Bit_Offset (F));
             end if;
 
             case Attr is
@@ -1540,10 +1540,10 @@ package body GNATLLVM.Exprs is
                   V := Position;
 
                when Attribute_First_Bit | Attribute_Bit =>
-                  V := S_Rem (Position, Size_Const_Int (+BPU));
+                  V := S_Rem (Position, Bitsize_Const_Int (+BPU));
 
                when Attribute_Last_Bit =>
-                  V := Position + Size_Const_Int (Esize (F) - 1);
+                  V := Position + Bitsize_Const_Int (Esize (F) - 1);
 
                when others =>
                   pragma Assert (Standard.False);
@@ -1568,27 +1568,26 @@ package body GNATLLVM.Exprs is
 
          begin
             pragma Assert (List_Length (Exprs) = 1);
-            V := (if   Attr = Attribute_Succ
-                   then Add (Base, One, "attr.succ")
-                     else Sub (Base, One, "attr.pred"));
+               V := (if   Attr = Attribute_Succ then Add (Base, One)
+                     else Sub (Base, One));
 
-            --  If this is a modular type, we have to check for wrap and
-            --  adjust if so.
+               --  If this is a non-binary modular type, we have to check
+               --  for wrap and adjust if so.
 
-            if Non_Binary_Modulus (GT) then
-               declare
-                  C_0  : constant GL_Value := Const_Null (Base);
-                  C_M1 : constant GL_Value :=
-                    Const_Int (Base, Modulus (GT) - 1);
+               if Non_Binary_Modulus (GT) then
+                  declare
+                     C_0  : constant GL_Value := Const_Null (Base);
+                     C_M1 : constant GL_Value :=
+                       Const_Int (Base, Modulus (GT) - 1);
+                     Cmp  : constant GL_Value :=
+                       (if Attr = Attribute_Succ then C_M1 else C_0);
+                     Val  : constant GL_Value :=
+                       (if Attr = Attribute_Succ then C_0  else C_M1);
 
-               begin
-                  if Attr = Attribute_Succ then
-                     V := Build_Select (I_Cmp (Int_EQ, Base, C_M1), C_0, V);
-                  else --  Attr = Attribute_Pred
-                     V := Build_Select (I_Cmp (Int_EQ, Base, C_0), C_M1, V);
-                  end if;
-               end;
-            end if;
+                  begin
+                     V := Build_Select (I_Cmp (Int_EQ, Base, Cmp), Val, V);
+                  end;
+               end if;
 
             return V;
          end Succ_Pred;
@@ -1601,17 +1600,19 @@ package body GNATLLVM.Exprs is
             return Emit_Expression (First (Expressions (N)));
 
          when Attribute_Alignment =>
+
+            if not Is_A_Type then
+               P_GT := Related_Type (Emit (Pref));
+            end if;
+
             return Const_Int (GT,
-                              To_Bytes (ULL (Nat'(Get_Type_Alignment (P_GT)))),
+                              ULL (Nat'(Get_Type_Alignment_In_Bytes (P_GT))),
                               Sign_Extend => False);
 
          when Attribute_Size | Attribute_Object_Size | Attribute_Value_Size
-            | Attribute_Max_Size_In_Storage_Elements
-         =>
+            | Attribute_Max_Size_In_Storage_Elements =>
          Size : declare
 
-            Is_A_Type   : constant Boolean :=
-              Is_Entity_Name (Pref) and then Is_Type (Entity (Pref));
             Max_Size    : constant Boolean :=
               Is_A_Type and then not Is_Constrained (P_GT);
             No_Padding  : constant Boolean :=
@@ -1621,15 +1622,13 @@ package body GNATLLVM.Exprs is
          begin
             --  If this is a value we want to use that value to help find
             --  the size of the type and also to get the actual
-            --  GL_Type. This is only useful for aggregate types or
-            --  N_Selected_Component and could cause us to needlessly make
+            --  GL_Type. And we are required to evaluate the prefix.
+            --  But don't do this for constants that don't need elaboration
+            --  because that could cause us to needlessly make
             --  a Reference in other cases.
 
-            if not Is_A_Type
-              and then (Is_Aggregate_Type (Full_Etype (Pref))
-                        or else Nkind (Pref) = N_Selected_Component)
-            then
-               V    := Emit_LValue (Pref);
+            if not Is_A_Type and then not Is_No_Elab_Needed (Pref) then
+               V    := Emit (Pref);
                P_GT := Related_Type (V);
             end if;
 
@@ -1648,6 +1647,11 @@ package body GNATLLVM.Exprs is
          end Size;
 
          when Attribute_Component_Size =>
+
+            if not Is_A_Type then
+               Discard (Emit (Pref));
+            end if;
+
             return Convert
               (Get_Type_Size (Full_Component_GL_Type (P_GT), Max_Size => True),
                GT);
@@ -1655,6 +1659,7 @@ package body GNATLLVM.Exprs is
          when Attribute_Descriptor_Size =>
             pragma Assert (Is_Unconstrained_Array (P_GT));
 
+            Discard (Emit (Pref));
             return Get_Bound_Size (P_GT);
 
          when Attribute_Passed_By_Reference =>
@@ -1670,7 +1675,15 @@ package body GNATLLVM.Exprs is
               (GT, Get_Mechanism_Code (Entity (Pref), Expressions (N)));
 
          when Attribute_Null_Parameter =>
-            return Load (Const_Null_Ref (P_GT));
+
+            --  This attribute denotes an imaginary object allocated at
+            --  address zero, and the identity of that object must be
+            --  represented by the address zero in the argument list. So
+            --  return a null reference and let the caller pass it along.
+            --  Loading from it here would both be undefined behavior and
+            --  lose the address zero.
+
+            return Const_Null_Ref (P_GT);
 
          when others =>
             pragma Assert (Decls_Only);
@@ -1800,7 +1813,7 @@ package body GNATLLVM.Exprs is
               and then Is_Pointer (Designated_Type_Of (Dest))
               and then Type_Of (Src) /= Designated_Type_Of (Dest)
             then
-               Src := Pointer_Cast (Src, Designated_Type_Of (Dest));
+               Src := G_Is (Src, Dest_GT);
             end if;
          end if;
 
@@ -1815,15 +1828,14 @@ package body GNATLLVM.Exprs is
       then
          declare
             Size : constant GL_Value :=
-              To_Bytes (Compute_Size (Dest_GT, Related_Type (Src), Dest, Src,
-                                      For_Assignment => True));
+              Compute_Size_In_Bytes (Dest_GT, Related_Type (Src), Dest, Src,
+                                     For_Assignment => True);
 
          begin
             if Size /= 0 then
-               Build_MemSet (Pointer_Cast (Get (Dest, Reference),
-                                           A_Char_GL_Type),
+               Build_MemSet (Get (Dest, Reference),
                              Const_Null (SSI_GL_Type), Size,
-                             To_Bytes (Get_Type_Alignment (Dest_GT)),
+                             Get_Type_Alignment_In_Bytes (Dest_GT),
                              Is_Volatile (Dest),
                              TBAA =>
                                Compute_TBAA_Access (Dest, No_GL_Value, Size));
@@ -1842,7 +1854,7 @@ package body GNATLLVM.Exprs is
 
       elsif (No (E) or else (Is_Loadable_Type (Full_GL_Type (E))
                              and then Full_GL_Type (E) = Related_Type (Dest)))
-        and then (No (Value) or else Is_Loadable_Type (Value))
+        and then Is_Loadable_Type (Src_GT)
         and then not Is_Class_Wide_Equivalent_Type (Dest_GT)
       then
          Src := Get (Src, (if Src_R = Bounds_And_Data then Src_R else Data));
@@ -1850,8 +1862,8 @@ package body GNATLLVM.Exprs is
          if Relationship (Dest) = Fat_Pointer
            or else Type_Of (Src) /= Element_Type_Of (Dest)
          then
-            Dest := Ptr_To_Relationship (Get (Dest, Reference), Src,
-                                         Ref (Relationship (Src)));
+            Dest := G_Is_Relationship (Get (Dest, Reference), Src,
+                                       Ref (Relationship (Src)));
          end if;
 
          Store (Src, Dest);
@@ -1863,8 +1875,8 @@ package body GNATLLVM.Exprs is
             Need_Volatile    : constant Boolean :=
               Is_Volatile (Src) or else Is_Volatile (Dest);
             Size             : GL_Value         :=
-              Compute_Size (Dest_GT, Related_Type (Src), Dest, Src,
-                            For_Assignment => True);
+              Compute_Size_In_Bytes (Dest_GT, Related_Type (Src), Dest, Src,
+                                     For_Assignment => True);
             Mem_Src, Mem_Dst : GL_Value;
 
          begin
@@ -1886,14 +1898,13 @@ package body GNATLLVM.Exprs is
 
             if Src_R = Reference_To_Bounds_And_Data then
                pragma Assert (Dest_R = Src_R);
-               Size := Size + Get_Bound_Size (Related_Type (Src));
+               Size := Size + Get_Bound_Size_In_Bytes (Related_Type (Src));
             end if;
 
             --  Compute the size in bytes and any pointer casts
             --  outside of the call to create the memory operation to
             --  ensure a consistent ordering.
 
-            Size    := To_Bytes (Size);
             Mem_Src := Get (Src, Src_R);
             Mem_Dst := Get (Dest, Dest_R);
 
@@ -1913,8 +1924,8 @@ package body GNATLLVM.Exprs is
                   Temp : constant GL_Value :=
                     Array_Alloca
                       (SSI_GL_Type, Size, Empty,
-                       To_Bytes (Nat'Max (Get_Type_Alignment (Dest_GT),
-                                          Get_Type_Alignment (Src_GT))));
+                       Nat'Max (Get_Type_Alignment_In_Bytes (Dest_GT),
+                                Get_Type_Alignment_In_Bytes (Src_GT)));
 
                begin
                   Call_SM_Copy_From (Temp, Mem_Src, Size);
@@ -1923,7 +1934,7 @@ package body GNATLLVM.Exprs is
 
             --  If emitting C and this is of zero size, do nothing
 
-            elsif Emit_C and then Size = Size_Const_Null then
+            elsif Emit_C and then Is_Const_0 (Size) then
                null;
 
             --  Otherwise use memcpy if we know there's no overlap
@@ -1931,10 +1942,8 @@ package body GNATLLVM.Exprs is
             elsif (Forwards_OK and then Backwards_OK)
               or else (Present (Expr) and then Is_Safe_From (Dest, Expr))
             then
-               Mem_Src := Pointer_Cast (Mem_Src, A_Char_GL_Type);
-               Mem_Dst := Pointer_Cast (Mem_Dst, A_Char_GL_Type);
-               Build_MemCpy (Mem_Dst, To_Bytes (Get_Type_Alignment (Dest_GT)),
-                             Mem_Src, To_Bytes (Get_Type_Alignment (Src_GT)),
+               Build_MemCpy (Mem_Dst, Get_Type_Alignment_In_Bytes (Dest_GT),
+                             Mem_Src, Get_Type_Alignment_In_Bytes (Src_GT),
                              Size, Need_Volatile,
                              TBAA        =>
                                Compute_TBAA_Access (Dest, Src, Size),
@@ -1944,8 +1953,8 @@ package body GNATLLVM.Exprs is
             --  Or else use memmove
 
             else
-               Build_MemMove (Mem_Dst, To_Bytes (Get_Type_Alignment (Dest_GT)),
-                              Mem_Src, To_Bytes (Get_Type_Alignment (Src_GT)),
+               Build_MemMove (Mem_Dst, Get_Type_Alignment_In_Bytes (Dest_GT),
+                              Mem_Src, Get_Type_Alignment_In_Bytes (Src_GT),
                               Size, Need_Volatile,
                               TBAA => Compute_TBAA_Access (Dest, Src, Size));
             end if;
@@ -1964,13 +1973,46 @@ package body GNATLLVM.Exprs is
       Output_Constraint : Node_Id            := Empty;
       Output_Val        : GL_Value           := No_GL_Value;
       Output_Variable   : Node_Id;
+      Indirect_Output   : Boolean := False;
+      Constraint_Kind   : Asm_Constraint_Kind;
       Input             : Node_Id;
       Clobber           : System.Address;
       Fn_MD             : MD_Type;
 
+      function Classify (C : N_String_Literal_Id; Output : Boolean := False)
+                         return Asm_Constraint_Kind;
+      --  Validate an operand constraint and choose its representation
+
+      --------------
+      -- Classify --
+      --------------
+
+      function Classify
+        (C : N_String_Literal_Id; Output : Boolean := False)
+         return Asm_Constraint_Kind
+      is
+         Kind : constant Asm_Constraint_Kind :=
+           Classify_Asm_Constraint
+             (Target_Info,
+              To_String (Strval (C)),
+              (if Present (Output_Constraint)
+               then To_String (Strval (Output_Constraint))
+               else ""),
+              Output);
+
+      begin
+         if Kind = Invalid_Constraint then
+            Error_Msg_N ("invalid Asm constraint", C);
+         elsif Kind = Read_Write_Constraint then
+            Error_Msg_N ("read/write Asm output is not supported", C);
+         end if;
+
+         return Kind;
+      end Classify;
+
    begin
-      --  LLVM only allows one output, so just get the information on
-      --  it, if any, and give an error if there's a second one.
+      --  We currently support one output, which may be direct or indirect.
+      --  Diagnose additional outputs before building the call.
 
       Setup_Asm_Outputs (N);
       Output_Variable := Asm_Output_Variable;
@@ -1978,11 +2020,18 @@ package body GNATLLVM.Exprs is
       if Present (Output_Variable) then
          Output_Constraint := Asm_Output_Constraint;
          Constraint_Length := String_Length (Strval (Output_Constraint));
-         Output_Val        := Emit_LValue (Output_Variable);
+         Constraint_Kind := Classify (Output_Constraint, Output => True);
+         if Constraint_Kind not in Value_Constraint | Memory_Constraint then
+            return;
+         end if;
+
+         Indirect_Output := Constraint_Kind = Memory_Constraint;
+         Output_Val := Get (Emit_LValue (Output_Variable), Reference);
          Next_Asm_Output;
 
          if Present (Asm_Output_Variable) then
-            Error_Msg_N ("'L'L'V'M only allows one output", N);
+            Error_Msg_N ("only one Asm output is supported", N);
+            return;
          end if;
       end if;
 
@@ -1993,6 +2042,11 @@ package body GNATLLVM.Exprs is
       Input := Asm_Input_Value;
 
       while Present (Input) loop
+         Constraint_Kind := Classify (Asm_Input_Constraint);
+         if Constraint_Kind not in Value_Constraint | Memory_Constraint then
+            return;
+         end if;
+
          Num_Inputs        := Num_Inputs + 1;
          Constraint_Length := Constraint_Length +
            String_Length (Strval (Asm_Input_Constraint));
@@ -2014,12 +2068,16 @@ package body GNATLLVM.Exprs is
       end loop;
 
       declare
-         Args             : GL_Value_Array (1 .. Num_Inputs);
+         Num_Args         : constant Nat :=
+           Num_Inputs + Boolean'Pos (Indirect_Output);
+         Args             : GL_Value_Array (1 .. Num_Args);
+         Element_Types    : MD_Type_Array (Args'Range) :=
+           (others => No_MD_Type);
          Constraint_Pos   : Integer          := 0;
          Input_Pos        : Nat              := 0;
          Need_Comma       : Boolean          := False;
          Constraint_Len   : constant Integer :=
-           Integer (Num_Inputs + Constraint_Length + 3);
+           Integer (Num_Inputs + (Constraint_Length * 7) + 3);
          In_Template_Len  : constant Integer :=
            Integer (String_Length (Template_Strval));
          Out_Template_Len : constant Integer :=
@@ -2030,11 +2088,13 @@ package body GNATLLVM.Exprs is
          Arg_Modifier     : String (1 .. In_Template_Len);
          Arg_Modifier_Pos : Integer;
          Asm              : GL_Value;
+         Result           : GL_Value;
          In_Template_Pos  : Integer := 0;
          Out_Template_Pos : Integer := 0;
 
          procedure Add_Char (C : Character);
-         procedure Add_Constraint (N : N_String_Literal_Id);
+         procedure Add_Constraint
+           (N : N_String_Literal_Id; Indirect : Boolean := False);
          procedure Add_Template_Char (C : Character);
          procedure Next_Template_Char;
 
@@ -2053,14 +2113,102 @@ package body GNATLLVM.Exprs is
          -- Add_Constraint --
          --------------------
 
-         procedure Add_Constraint (N : N_String_Literal_Id) is
+         procedure Add_Constraint
+           (N : N_String_Literal_Id; Indirect : Boolean := False)
+         is
+            Is_X86_Target : constant Boolean :=
+              Is_x86_Family (Normalized_Target_Triple.all);
+            Length        : constant Nat     := String_Length (Strval (N));
+            C             : Character;
+            J             : Nat              := 1;
+
+            procedure Add_String (S : String);
+
+            ----------------
+            -- Add_String --
+            ----------------
+
+            procedure Add_String (S : String) is
+            begin
+               for C of S loop
+                  Add_Char (C);
+               end loop;
+            end Add_String;
+
          begin
             if Need_Comma then
                Add_Char (',');
             end if;
 
-            for J in 1 .. String_Length (Strval (N)) loop
-               Add_Char (Get_Character (Get_String_Char (Strval (N), J)));
+            --  LLVM marks indirect operands with '*', after the output
+            --  marker and before any constraint modifiers.
+
+            if Indirect then
+               if Get_Character (Get_String_Char (Strval (N), 1)) = '=' then
+                  Add_Char ('=');
+                  J := 2;
+               end if;
+
+               Add_Char ('*');
+            end if;
+
+            while J <= Length loop
+               C := Get_Character (Get_String_Char (Strval (N), J));
+
+               if C = '*' then
+                  --  GCC's register preference modifier is not LLVM's
+                  --  indirect marker, which we have already emitted.
+
+                  J := J + 1;
+
+               elsif not Is_X86_Target then
+                  Add_Char (C);
+                  J := J + 1;
+
+               --  LLVM uses '^' to mark multi-letter constraints. Process
+               --  these before single-letter constraints so, for example,
+               --  the 't' in "Yt" is not mistaken for the x87 register.
+
+               elsif J < Length
+                 and then
+                   ((C = 'W'
+                       and then Get_Character
+                         (Get_String_Char (Strval (N), J + 1)) = 's')
+                    or else
+                      (C = 'Y'
+                       and then Get_Character
+                         (Get_String_Char (Strval (N), J + 1))
+                           in '2' | 'i' | 'k' | 'm' | 't' | 'z')
+                    or else
+                      (C = 'j'
+                       and then Get_Character
+                         (Get_String_Char (Strval (N), J + 1)) in 'r' | 'R'))
+               then
+                  Add_Char ('^');
+                  Add_Char (C);
+                  Add_Char
+                    (Get_Character (Get_String_Char (Strval (N), J + 1)));
+                  J := J + 2;
+
+               --  LLVM expects fixed x86 registers in braces, unlike GCC's
+               --  single-letter constraints. The backend adjusts these base
+               --  register names to the operand width.
+
+               else
+                  case C is
+                     when 'a' => Add_String ("{ax}");
+                     when 'b' => Add_String ("{bx}");
+                     when 'c' => Add_String ("{cx}");
+                     when 'd' => Add_String ("{dx}");
+                     when 'S' => Add_String ("{si}");
+                     when 'D' => Add_String ("{di}");
+                     when 't' => Add_String ("{st}");
+                     when 'u' => Add_String ("{st(1)}");
+                     when others => Add_Char (C);
+                  end case;
+
+                  J := J + 1;
+               end if;
             end loop;
          end Add_Constraint;
 
@@ -2091,7 +2239,13 @@ package body GNATLLVM.Exprs is
          --  Output constraints come first
 
          if Present (Output_Variable) then
-            Add_Constraint (Output_Constraint);
+            Add_Constraint (Output_Constraint, Indirect_Output);
+            if Indirect_Output then
+               Input_Pos := Input_Pos + 1;
+               Args (Input_Pos) := Output_Val;
+               Element_Types (Input_Pos) :=
+                 Designated_Type (Type_Of (Output_Val));
+            end if;
          end if;
 
          --  Collect inputs and add their constraints
@@ -2100,8 +2254,30 @@ package body GNATLLVM.Exprs is
          Input := Asm_Input_Value;
          while Present (Input) loop
             Input_Pos := Input_Pos + 1;
-            Args (Input_Pos) := Get (Emit_Expression (Input), Object);
-            Add_Constraint (Asm_Input_Constraint);
+            Constraint_Kind := Classify (Asm_Input_Constraint);
+            if Constraint_Kind = Memory_Constraint then
+               Args (Input_Pos) := Get (Emit_LValue (Input), Reference);
+               Element_Types (Input_Pos) :=
+                 Designated_Type (Type_Of (Args (Input_Pos)));
+            else
+               Args (Input_Pos) := Get (Emit_Expression (Input), Object);
+            end if;
+
+            --  LLVM interprets integer asm immediates as signed. Widen
+            --  nonstandard integer widths here so modular values retain
+            --  their value when LLVM legalizes the operands. Use the same
+            --  types for register inputs and outputs, including tied ones.
+
+            if Constraint_Kind = Value_Constraint
+              and then Is_Integer_Type (Args (Input_Pos))
+            then
+               Args (Input_Pos) :=
+                 Convert (Args (Input_Pos),
+                          Asm_Operand_Type (Related_Type (Args (Input_Pos))));
+            end if;
+
+            Add_Constraint
+              (Asm_Input_Constraint, Constraint_Kind = Memory_Constraint);
             Next_Asm_Input;
             Input := Asm_Input_Value;
          end loop;
@@ -2169,6 +2345,14 @@ package body GNATLLVM.Exprs is
 
                   Add_Template_Char ('}');
                end if;
+
+            elsif Template_Char = '$' then
+
+               --  Escape '$' with '$$'.
+
+               Add_Template_Char ('$');
+               Add_Template_Char ('$');
+
             else
                Add_Template_Char (Template_Char);
             end if;
@@ -2178,21 +2362,32 @@ package body GNATLLVM.Exprs is
 
          Asm :=
            Inline_Asm
-             (Args, Output_Variable, Template (1 .. Out_Template_Pos),
+             (Args, (if Indirect_Output then Empty else Output_Variable),
+              Template (1 .. Out_Template_Pos),
               Constraints (1 .. Constraint_Pos), Fn_MD,
               Is_Asm_Volatile (N), False);
 
-         --  If we have an output, generate the call with an output and
-         --  store the result, casting the output pointer to the right type
-         --  to handle LLVM's refusal of some output types. Otherwise, just
-         --  do the call.
+         Result := Call (Asm, Fn_MD, Args);
+         if Sloc (N) > No_Location then
+            Set_Asm_Location (+Result, ULL (Sloc (N)));
+         end if;
 
-         if Present (Output_Variable) then
-            Store
-              (Call (Asm, Fn_MD, Args),
-               Ptr_To_Ref (Output_Val, Related_Type (Asm)));
-         else
-            Call (Asm, Fn_MD, Args);
+         for J in Args'Range loop
+            if Present (Element_Types (J)) then
+               Add_Asm_Element_Type
+                 (+Result, unsigned (J - Args'First), +Element_Types (J));
+            end if;
+         end loop;
+
+         --  Only direct outputs return a value to store. Memory outputs
+         --  already refer to their destination storage.
+
+         if Present (Output_Variable) and then not Indirect_Output then
+            if Is_Integer_Type (Output_Val) then
+               Result := Convert (Result, Related_Type (Output_Val));
+            end if;
+
+            Store (Result, G_Is_Ref (Output_Val, Related_Type (Result)));
          end if;
       end;
    end Emit_Code_Statement;

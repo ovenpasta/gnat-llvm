@@ -47,7 +47,7 @@ package GNATLLVM.Codegen is
    Tune_CPU        : String_Access  := null;
    --  Name of the CPU to tune for (-mtune=), if any
 
-   ABI             : String_Access := new String'("");
+   ABI             : String_Access  := new String'("");
    --  Name of the ABI to use during code generation.
 
    Features        : String_Access  := new String'("");
@@ -66,11 +66,13 @@ package GNATLLVM.Codegen is
    Code_Gen_Level  : Code_Gen_Opt_Level_T := Code_Gen_Level_None;
    --  Optimization level for codegen
 
-   Code_Model        : Code_Model_T  := Code_Model_Default;
-   Reloc_Mode        : Reloc_Mode_T  := Reloc_Default;
-   PIC_Level         : PIC_PIE_Level := 0;
-   PIE_Level         : PIC_PIE_Level := 0;
-   No_Implicit_Float : Boolean       := False;
+   Code_Model                     : Code_Model_T  := Code_Model_Default;
+   Reloc_Mode                     : Reloc_Mode_T  := Reloc_Default;
+   PIC_Level                      : PIC_PIE_Level := 0;
+   PIE_Level                      : PIC_PIE_Level := 0;
+   No_Implicit_Float              : Boolean       := False;
+   No_Red_Zone                    : Boolean       := False;
+   Enable_Experimental_Extensions : Boolean       := False;
    --  Code generation options
 
    Code_Opt_Level  : Int            := 0;
@@ -79,6 +81,18 @@ package GNATLLVM.Codegen is
 
    SEH             : Boolean        := False;
    --  True if the target supports Structured Exception Handling
+
+   Is_Windows_Target : Boolean      := False;
+   --  True if the target is a Windows (PE/COFF) target.
+
+   Is_RISCV64_Target : Boolean  := False;
+   --  True if the target is 64-bit RISC-V
+
+   Need_Unwind_Tables : Boolean := False;
+   --  True if the target requires the `uwtable` attribute to be set on
+   --  emitted functions (and a default unwind-table kind on the module)
+   --  so that every function gets an FDE -- including leaf functions
+   --  that have no EH constructs of their own.
 
    Force_Frame_Pointers : Boolean := False;
    --  True if the target needs frame pointers
@@ -105,6 +119,18 @@ package GNATLLVM.Codegen is
    --  True if we should optimize IR before writing it out when optimization
    --  is enabled.
 
+   Call_Graph_Section : Boolean := False;
+   --  True if we should emit call-graph information into an ELF section
+
+   Stack_Size_Section : Boolean := False;
+   --  True if we should emit stack-size information into an ELF section
+
+   Function_Sections : Boolean := False;
+   --  True if each function should be emitted into a separate section
+
+   Data_Sections : Boolean := False;
+   --  True if each data object should be emitted into a separate section
+
    Enable_Execute_Stack : Boolean := False;
    --  True if we have to explicitly make the stack executable when we need
    --  it to be (e.g., when using stack-allocated trampolines).
@@ -123,12 +149,17 @@ package GNATLLVM.Codegen is
    No_Builtins             : Boolean       := False;
    --  Switch options for optimization
 
-   Enable_Fuzzer            : Boolean       := False;
-   Enable_Address_Sanitizer : Boolean       := False;
-   San_Cov_Allow_List       : String_Access := null;
-   San_Cov_Ignore_List      : String_Access := null;
+   Enable_Fuzzer               : Boolean       := False;
+   Enable_Address_Sanitizer    : Boolean       := False;
+   Enable_HW_Address_Sanitizer : Boolean       := False;
+   San_Cov_Allow_List          : String_Access := null;
+   San_Cov_Ignore_List         : String_Access := null;
    --  Sanitizer options (including the fuzzer, which implies coverage
    --  sanitizer)
+
+   Protect_Branches : Boolean := False;
+   Protect_Returns  : Boolean := False;
+   --  Control-flow protection
 
    Force_Activation_Record_Parameter : Boolean := False;
    --  Indicates that we need to force all subprograms to have an activation
@@ -164,6 +195,9 @@ package GNATLLVM.Codegen is
    function Get_LLVM_Error_Msg (Msg : Ptr_Err_Msg_Type) return String;
    --  Get the LLVM error message that was stored in Msg
 
+   procedure Emit_Empty_Object_File (Name : String);
+   --  Emit an empty object file for the configured target
+
    --  ??? The following should be moved back to the body once VC21-031 aka
    --  eng/toolchain/gnat-llvm#361 is fixed.
 
@@ -179,5 +213,14 @@ package GNATLLVM.Codegen is
       Table_Increment      => 1,
       Table_Name           => "Plugins");
    --  Pass plugins to load
+
+   package Switches is new Table.Table
+     (Table_Component_Type => String_Access,
+      Table_Index_Type     => Interfaces.C.int,
+      Table_Low_Bound      => 1,
+      Table_Initial        => 5,
+      Table_Increment      => 1,
+      Table_Name           => "Switches");
+   --  Switches to forward to LLVM
 
 end GNATLLVM.Codegen;

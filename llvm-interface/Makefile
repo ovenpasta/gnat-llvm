@@ -10,8 +10,6 @@ AR=ar q
 LN_S=ln -sf
 CP_DIR=cp -pr
 
-EXE=
-
 GNATMAKE=gnatmake
 
 GPROPT=-XBuild=Production
@@ -32,12 +30,16 @@ CLANG_CXXFLAGS :=
 CLANG_INCLUDE_DIR := $(abspath $(shell $(LLVM_CONFIG) --includedir)/../../clang/include)
 
 ifneq ($(wildcard $(CLANG_INCLUDE_DIR)/.),)
-  CLANG_CXXFLAGS := -I$(CLANG_INCLUDE_DIR) -I$(abspath $(shell $(LLVM_CONFIG) --obj-root)/tools/clang/include)
+  CLANG_CXXFLAGS := -isystem$(CLANG_INCLUDE_DIR) -isystem$(abspath $(shell $(LLVM_CONFIG) --obj-root)/tools/clang/include)
 endif
 
 LDFLAGS=$(shell $(LLVM_CONFIG) --libs all --ldflags --system-libs)
 CXXFLAGS=
-ALL_CXXFLAGS=$(shell $(LLVM_CONFIG) --cxxflags) $(CXXFLAGS) $(CLANG_CXXFLAGS) -I.
+# The headers of LLVM and Clang are included as system headers, so that their
+# warnings do not stop a Debug build, which uses -Werror for our own code.
+# Also, we filter out "-stdlib=..." because GCC doesn't understand it.
+LLVM_CXXFLAGS=$(filter-out -stdlib=%,$(patsubst -I%,-isystem%,$(shell $(LLVM_CONFIG) --cxxflags)))
+ALL_CXXFLAGS=$(LLVM_CXXFLAGS) $(CXXFLAGS) $(CLANG_CXXFLAGS) -I.
 LLVM_INCLUDE_DIR=$(shell $(LLVM_CONFIG) --includedir)
 LLVM_VERSION=$(shell $(LLVM_CONFIG) --version | cut -d. -f1)
 
@@ -51,17 +53,20 @@ else
   GNAT_VERSION_STRING := $(GCC_BASE_VER) ($(GCC_DEV_PHASE))
 endif
 
-GPRBUILD=gprbuild -v -n -XLLVM_Version=$(LLVM_VERSION) -XClang_Link_Lib=$(CLANG_LINK_LIB) -x
+GPRBUILD=gprbuild -v -XLLVM_Version=$(LLVM_VERSION) -XClang_Link_Lib=$(CLANG_LINK_LIB) -x
 
 ifeq ($(OS),Windows_NT)
   LN_S=cp -p
   LDFLAGS+=-Wl,--stack=0x2000000
-  EXE=.exe
+  EXEEXT=.exe
+  SOEXT=.dll
 else
   # In order to enable pass plugins, the compiler binary needs to reexport LLVM
   # symbols to shared objects. We achieve this by building with -rdynamic (which
   # is equivalent to -Wl,--export-dynamic), just like Clang.
   LDFLAGS+=-rdynamic
+  EXEEXT=
+  SOEXT=.so
 endif
 
 compare=cmp --ignore-initial=16
@@ -103,38 +108,38 @@ setup:
 	  $(LN_S) $(GNAT_SRC)/libgnat/$$f obj; \
 	done
 	./check_for_LLVM_aliasing_bug.sh "$(LLVM_CONFIG)"
-	./check_for_llvm_apis.sh "$(LLVM_CONFIG)"
+	./check_for_llvm_apis.sh "$(LLVM_CONFIG)" "$(LLVM_CXXFLAGS)"
 	./configure_default_target.sh "$(llvm_target)" \
 	  "$(shell $(LLVM_CONFIG) --version)"
 
 build: setup force
-	$(GPRBUILD) -Pgnat_llvm -j$(PROCS) \
+	+$(GPRBUILD) -Pgnat_llvm -j$(PROCS) \
 	  -largs $(LDFLAGS) -cargs:c++ $(ALL_CXXFLAGS) \
 	  -cargs:c -DGNAT_VERSION_STRING='"$(GNAT_VERSION_STRING)"' -margs
-	$(GPRBUILD) -Ptools -j$(PROCS)
+	+$(GPRBUILD) -Ptools -j$(PROCS)
 
 build-uninit: setup force
-	$(GPRBUILD) -XBuild=Uninitialized -Pgnat_llvm -j$(PROCS) \
+	+$(GPRBUILD) -XBuild=Uninitialized -Pgnat_llvm -j$(PROCS) \
 	  -largs $(LDFLAGS) -cargs:c++ $(ALL_CXXFLAGS) \
 	  -cargs:c -DGNAT_VERSION_STRING='"$(GNAT_VERSION_STRING)"' -margs
-	$(GPRBUILD) -Ptools -j$(PROCS)
+	+$(GPRBUILD) -Ptools -j$(PROCS)
 
 build-opt: setup force
-	$(GPRBUILD) $(GPROPT) -Pgnat_llvm -j$(PROCS) \
+	+$(GPRBUILD) $(GPROPT) -Pgnat_llvm -j$(PROCS) \
 	  -largs $(LDFLAGS) -cargs:c++ $(ALL_CXXFLAGS) \
 	  -cargs:c -DGNAT_VERSION_STRING='"$(GNAT_VERSION_STRING)"' -margs
-	$(GPRBUILD) $(GPROPT) -Ptools -j$(PROCS)
+	+$(GPRBUILD) $(GPROPT) -Ptools -j$(PROCS)
 
 # Target for building with coverage instrumentation.
 build-cov: setup force
 	$(RMDIR) obj/cov bin/cov
 	gnatcov instrument -Pgnat_llvm --subdirs=cov --level=stmt --dump-trigger=atexit
 	gnatcov instrument -Ptools --subdirs=cov --level=stmt --dump-trigger=atexit
-	$(GPRBUILD) -Pgnat_llvm -j$(PROCS) -O \
+	+$(GPRBUILD) -Pgnat_llvm -j$(PROCS) -O \
 	  --subdirs=cov --src-subdirs=gnatcov-instr \
 	  --implicit-with=$(pwd)/../gnatcov_rts-build/install/share/gpr/gnatcov_rts_full.gpr \
 	  -largs $(LDFLAGS) -cargs:c++ $(ALL_CXXFLAGS)
-	$(GPRBUILD) -Ptools -j$(PROCS) -O \
+	+$(GPRBUILD) -Ptools -j$(PROCS) -O \
 	  --subdirs=cov --src-subdirs=gnatcov-instr \
 	  --implicit-with=$(pwd)/../gnatcov_rts-build/install/share/gpr/gnatcov_rts_full.gpr \
 	  -largs $(LDFLAGS)
@@ -243,16 +248,30 @@ LIBRARY_KIND=static
 
 # used in Makefile.rtl
 ADAC=$(pwd)/bin/llvm-gcc
-CROSSGCC=gcc
 
 # GNAT-LLVM does not support the Ada/C++ interop path used by raise-gcc.c.
 # Force the runtime build to use its non-C++-interop configuration.
 EXTRALIBFLAGS += -DGXX_EH_INTEROP=0
 
-OSCONS_CC=$(CROSSGCC)
+# Clang needs the switch "-fno-integrated-as" when processing s-oscons-tmplt.i
+# below because the inline assembly in it isn't real target assembly. Without
+# the switch, Clang would complain that its integrated assembler can't make
+# sense of the pseudo assembly instructions.
+
+ifdef CROSSGCC
+  OSCONS_CC=$(CROSSGCC)
+  OSCONS_SWITCHES=
+else ifneq ($(target_clang),)
+  OSCONS_CC=$(target_clang)
+  OSCONS_SWITCHES=-fno-integrated-as
+else
+  OSCONS_CC=clang
+  OSCONS_SWITCHES=-fno-integrated-as
+endif
+
 OSCONS_CPP=$(OSCONS_CC) -E -C -DTARGET=\"$(target)\" -iquote $(GNAT_SRC) \
   $(GNAT_SRC)/s-oscons-tmplt.c > s-oscons-tmplt.i
-OSCONS_EXTRACT=$(OSCONS_CC) -S s-oscons-tmplt.i
+OSCONS_EXTRACT=$(OSCONS_CC) -S $(OSCONS_SWITCHES) s-oscons-tmplt.i
 
 objext=.o
 
@@ -269,18 +288,30 @@ else ifeq ($(strip $(filter-out linux,$(target_os))),)
 	$(MV) $(RTSLIB)/libgnarl_pic.a .
 	$(RMDIR) $(RTS)
 	$(MAKE) quicklib LIBRARY_KIND=dynamic GPRBUILD="$(GPRBUILD) --gpr=2" LN_S="cp -p"
-	$(MV) $(RTSLIB)/libgna*.so .
+	$(MV) $(RTSLIB)/libgna*$(SOEXT) .
 	$(MAKE) gnatlib-automated
 	$(MV) libgnat_pic.a $(RTSLIB)
 	$(MV) libgnarl_pic.a $(RTSLIB)
-	$(MV) libgna*.so $(RTSLIB)
+	$(MV) libgna*$(SOEXT) $(RTSLIB)
+# On Windows, we always build position-independent code. This means that the
+# static runtime is valid for use in DLLs (i.e., encapsulated SALs), so that we
+# don't need to build a separate libgnat_pic.a. The GPR tools automatically
+# pick libgnat.a if libgnat_pic.a doesn't exist, but let's be on the safe side
+# and create a copy, just like GCC does.
+else ifeq ($(strip $(filter-out mingw32,$(target_os))),)
+	$(MAKE) quicklib LIBRARY_KIND=dynamic GPRBUILD="$(GPRBUILD) --gpr=2" LN_S="cp -p"
+	$(MV) $(RTSLIB)/libgna*$(SOEXT) .
+	$(MAKE) gnatlib-automated
+	cp -p $(RTSLIB)/libgnat.a $(RTSLIB)/libgnat_pic.a
+	cp -p $(RTSLIB)/libgnarl.a $(RTSLIB)/libgnarl_pic.a
+	$(MV) libgna*$(SOEXT) $(RTSLIB)
 else
 	$(MAKE) gnatlib-automated
 endif
 
 gnatlib: build
 	$(RMDIR) $(RTS)
-	$(MAKE) CFLAGS="$(CFLAGS) -g" EXTRALIBFLAGS="$(EXTRALIBFLAGS)" quicklib
+	$(MAKE) CFLAGS="$(CFLAGS) -g" EXTRALIBFLAGS="$(EXTRALIBFLAGS)" LN_S="cp -p" quicklib
 
 gnatlib-automated: build-opt
 	$(RMDIR) $(RTS)
@@ -304,7 +335,7 @@ gnatlib-shared:
 	  LIBRARY_KIND=dynamic gnatlib
 
 gnatlib-bc:
-	PATH=$(pwd)/bin:$(clang_path):$$PATH \
+	+PATH=$(pwd)/bin:$(clang_path):$$PATH \
 	$(GPRBUILD) -c --subdirs=bc -j$(PROCS) \
 	  -P$(RTSDIR)/libada \
 	  -XCFLAGS="$(CFLAGS) -I../../adainclude -I../../include -emit-llvm"
@@ -329,7 +360,7 @@ quicklib: $(RTSDIR) $(LIBEXEC_DIR)
 ifeq ($(RTS_TRIPLE),)
 	ln -sfn gnat-llvm/$(llvm_target)/$(RTSBASE) $(pwd)/lib/$(RTSBASE)
 endif
-	PATH=$(pwd)/bin:$(clang_path):$$PATH \
+	+PATH=$(pwd)/bin:$(clang_path):$$PATH \
 	$(GPRBUILD) -p --target=$(target) $(RTS_GPRFLAGS) $(RTSSWITCH) -j$(PROCS) -P$(RTSDIR)/libada \
 	  -XCFLAGS="$(CFLAGS) -I$(LLVM_INCLUDE_DIR)" \
 	  -XEXTRALIBFLAGS="$(EXTRALIBFLAGS)" \
@@ -357,6 +388,11 @@ $(RTSDIR):
 	  $(MV) s-oscons.ads $(RTSDIR) && $(MV) s-oscons.h $(RTSDIR) && \
 	  $(RM) s-oscons-tmplt.*
 	sed -f $(pwd)/xsintnam.sed $(RTSDIR)/a-intnam.ads > $(RTSDIR)/s-intnam.ads
+	if grep -qFe cfsetxspeed.c $(RTSDIR)/libgnat.lst; then \
+	  $(OSCONS_CC) -no-pie $(GNAT_SRC)/cfsetxspeed-symbol-probe.c -o cfsetxspeed-symbol-probe && \
+	  cp $(GNAT_SRC)/cfsetxspeed-tmplt.c $(RTSDIR)/cfsetxspeed.c && \
+	  bash $(GNAT_SRC)/cfsetxspeed.sh cfsetxspeed-symbol-probe $(RTSDIR)/cfsetxspeed.c llvm-nm; \
+	fi
 
 # llvm-gcc normally links with the Clang binary found on the PATH. If a
 # different binary is needed (such as with our target-specific Clang binaries),
@@ -364,9 +400,12 @@ $(RTSDIR):
 $(LIBEXEC_DIR):
 ifneq ($(target_clang),)
 	$(MKDIR) "$(LIBEXEC_DIR)/bin"
-	$(LN_S) "$(target_clang)" $(LIBEXEC_DIR)/bin/llvm-helper$(EXE)
-	$(LN_S) "`dirname $(target_clang)`/ld.lld$(EXE)" $(LIBEXEC_DIR)/bin/ld.lld$(EXE)
-	$(CP_DIR) "`dirname $(target_clang)`/../lib" $(LIBEXEC_DIR)/lib
+	$(LN_S) "$(target_clang)" $(LIBEXEC_DIR)/bin/llvm-helper$(EXEEXT)
+	$(LN_S) "`dirname $(target_clang)`/ld.lld$(EXEEXT)" $(LIBEXEC_DIR)/bin/ld.lld$(EXEEXT)
+	$(CP_DIR) "`dirname $(target_clang)`/../lib" $(LIBEXEC_DIR)
+	if [ -d "`dirname $(target_clang)`/../$(llvm_target)" ] ; then \
+	  $(CP_DIR) "`dirname $(target_clang)`/../$(llvm_target)" $(LIBEXEC_DIR); \
+	fi
 endif
 
 # ZFP runtime
@@ -385,7 +424,7 @@ zfp-build:
 	  cp -p $(GNAT_SRC)/libgnat/$$f $(ZFPINCLUDE); \
 	done
 	cp -p zfp/*.* $(ZFPINCLUDE)
-	PATH=$(pwd)/bin:$(clang_path):$$PATH \
+	+PATH=$(pwd)/bin:$(clang_path):$$PATH \
 	$(GPRBUILD) -p --target=$(target) -j$(PROCS) -P$(ZFPINCLUDE)/zfp \
 	  -XCFLAGS="$(CFLAGS)" \
 	  -XEXTRALIBFLAGS="$(EXTRALIBFLAGS)" \
@@ -442,15 +481,15 @@ android_cc=$(android_ndk_bin)/clang --target=$(android_triple)
 # binary itself, not its <triple>-clang wrapper scripts, which run
 # "`dirname $0`/clang" and so don't work through a link; llvm-gcc passes it
 # the --target, and the clang finds its sysroot and libraries by its real
-# location, so the NDK's lib/ needn't be copied either. s-oscons needs
-# -fno-integrated-as: its template's inline asm is text for xoscons to
-# read, which clang's integrated assembler rejects even with -S. The ARM
+# location, so the NDK's lib/ needn't be copied either. s-oscons is
+# processed by the NDK's clang for the triple, with -fno-integrated-as as
+# for any clang (see OSCONS_SWITCHES above); CROSSGCC is for a GCC. The ARM
 # sigtramp-android.c includes <sigtramp-android-asm.h>, from adainclude.
 android_vars = \
   target=$(android_target) llvm_target=$(android_target) target_clang= \
   RTSBASE=$(ANDROID_RTSBASE) RTS_TRIPLE=$(android_triple) \
   RTS_GPRFLAGS=--config=$(android_stash)/android.cgpr \
-  CROSSGCC="$(android_cc) -fno-integrated-as" \
+  OSCONS_CC="$(android_cc)" OSCONS_SWITCHES=-fno-integrated-as \
   CFLAGS="$(ANDROID_CFLAGS)" \
   EXTRALIBFLAGS="$(EXTRALIBFLAGS) -I$(android_rts)/adainclude"
 

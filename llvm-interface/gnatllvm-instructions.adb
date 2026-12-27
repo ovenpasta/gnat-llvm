@@ -15,22 +15,30 @@
 -- of the license.                                                          --
 ------------------------------------------------------------------------------
 
-with Errout;   use Errout;
-with Restrict; use Restrict;
-with Rident;   use Rident;
-with Targparm; use Targparm;
+with Einfo.Utils; use Einfo.Utils;
+with Errout;      use Errout;
+with Restrict;    use Restrict;
+with Rident;      use Rident;
+with Sinput;      use Sinput;
+with Targparm;    use Targparm;
 
 with GNATLLVM.Blocks;      use GNATLLVM.Blocks;
-with GNATLLVM.Builtins;    use GNATLLVM.Builtins;
 with GNATLLVM.Codegen;     use GNATLLVM.Codegen;
 with GNATLLVM.Conversions; use GNATLLVM.Conversions;
 with GNATLLVM.GLType;      use GNATLLVM.GLType;
+with GNATLLVM.RISCV_ABI;   use GNATLLVM.RISCV_ABI;
 with GNATLLVM.Subprograms; use GNATLLVM.Subprograms;
 with GNATLLVM.Types;       use GNATLLVM.Types;
 with GNATLLVM.Utils;       use GNATLLVM.Utils;
 with GNATLLVM.Variables;   use GNATLLVM.Variables;
 
 package body GNATLLVM.Instructions is
+
+   function No_Overflow_Test
+     (Result, LHS : GL_Value; RHS : GL_Value := No_GL_Value) return Boolean
+     with Pre => Present (Result) and then Present (LHS);
+   --  True if we shouldn't test Result (which was derived from LHS
+   --  and, possibly, RHS) for an overflow.
 
    function MD_From_Indices
      (V : GL_Value; Idx_Array : Index_Array) return MD_Type
@@ -42,8 +50,15 @@ package body GNATLLVM.Instructions is
      (Func   : GL_Value;
       Fn_T   : Type_T;
       Args   : GL_Value_Array;
-      Name   : String := "") return Value_T;
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location;
+      SRet   : MD_Type    := No_MD_Type) return Value_T;
    --  Internal version of Call and Call_Ref
+
+   function Struct_Return_Attribute (MD : MD_Type) return Attribute_T
+     with Pre => Present (MD);
+   --  Build an sret attribute for the type MD
 
    function GEP_To_Relationship_Internal
      (Ptr      : GL_Value;
@@ -164,6 +179,27 @@ package body GNATLLVM.Instructions is
       Position_Builder_At_End (IR_Builder, BB);
    end Position_Builder_At_End;
 
+   ----------------------
+   -- No_Overflow_Test --
+   ----------------------
+
+   function No_Overflow_Test
+     (Result, LHS : GL_Value; RHS : GL_Value := No_GL_Value) return Boolean
+   is
+      --  If either operand or the result isn't a constant integer, if this
+      --  is a modular integer type, or if we already had an overflow, we
+      --  don't have to test for overflow. Note that we do want to test for
+      --  overflow for Size_Type even if it's a modular integer type
+      --  (unsigned).
+      --
+      --  ???  We can't currently test for overflow if wider than ULL.
+
+     (not Is_A_Constant_Int (LHS)
+      or else (Present (RHS) and then not Is_A_Constant_Int (RHS))
+      or else not Is_A_Constant_Int (Result) or else Overflowed (Result)
+      or else not GT_Check_Overflow (Related_Type (Result))
+      or else Esize (Result) > ULL'Size);
+
    ------------
    -- Alloca --
    ------------
@@ -246,10 +282,7 @@ package body GNATLLVM.Instructions is
      (V : GL_Value; GT : GL_Type; Name : String := "") return GL_Value
    is
      (GM
-        ((if   Tagged_Pointers
-          then Bit_Cast (IR_Builder, +V, Void_Ptr_T, Name)
-          else Ptr_To_Int (IR_Builder, +V, +Type_Of (GT), Name)),
-         GT, Type_Of (GT),
+        (Ptr_To_Int (IR_Builder, +V, +Type_Of (GT), Name), GT, Type_Of (GT),
          GV => V));
 
    ----------------
@@ -260,10 +293,7 @@ package body GNATLLVM.Instructions is
      (V : GL_Value; GT : GL_Type; Name : String := "") return GL_Value
    is
       P_MD   : constant MD_Type  := Pointer_Type (Type_Of (GT));
-      Ptr    : constant Value_T  :=
-        (if   Tagged_Pointers
-         then Pointer_Cast (IR_Builder, +V, +P_MD, Name)
-         else Int_To_Ptr (IR_Builder, +V, +P_MD, Name));
+      Ptr    : constant Value_T  := Int_To_Ptr (IR_Builder, +V, +P_MD, Name);
       Result : GL_Value          := GM_Ref (Ptr, GT, P_MD, V);
 
    begin
@@ -282,10 +312,7 @@ package body GNATLLVM.Instructions is
       Name : String := "") return GL_Value
    is
       MD     : constant MD_Type := Type_For_Relationship (GT, R);
-      Ptr    : constant Value_T :=
-        (if   Tagged_Pointers
-         then Pointer_Cast (IR_Builder, +V, +MD, Name)
-         else Int_To_Ptr (IR_Builder, +V, +MD, Name));
+      Ptr    : constant Value_T := Int_To_Ptr (IR_Builder, +V, +MD, Name);
       Result : GL_Value         := GM (Ptr, GT, MD, R, GV => V);
 
    begin
@@ -303,108 +330,20 @@ package body GNATLLVM.Instructions is
      (GM (Bit_Cast (IR_Builder, +V, +Type_Of (GT), Name), GT, Type_Of (GT),
           GV => V));
 
-   ------------------
-   -- Pointer_Cast --
-   ------------------
-
-   function Pointer_Cast
-     (V : GL_Value; GT : GL_Type; Name : String := "") return GL_Value
-   is
-      MD     : constant MD_Type := Type_Of (GT);
-      Result : GL_Value         :=
-        GM (Pointer_Cast (IR_Builder, +V, +MD, Name), GT, MD, GV => V);
-
-   begin
-      Initialize_TBAA_If_Changed (Result, V);
-      return Result;
-   end Pointer_Cast;
-
-   ----------------
-   -- Ptr_To_Ref --
-   ----------------
-
-   function Ptr_To_Ref
-     (V : GL_Value; GT : GL_Type; Name : String := "") return GL_Value
-   is
-      MD     : constant MD_Type := Pointer_Type (Type_Of (GT));
-      Result : GL_Value         :=
-        GM_Ref (Pointer_Cast (IR_Builder, +V, +MD, Name), GT, MD, V);
-
-   begin
-      Initialize_TBAA_If_Changed (Result, V);
-      return Result;
-   end Ptr_To_Ref;
-
    ----------------------
    -- Ptr_To_Array_Ref --
    ----------------------
 
-   function Ptr_To_Array_Ref
-     (V : GL_Value; GT : GL_Type; Name : String := "") return GL_Value
+   function Ptr_To_Array_Ref (V : GL_Value; GT : GL_Type) return GL_Value
    is
       MD     : constant MD_Type :=
         Pointer_Type (Variable_Array_Type (Type_Of (GT)));
-      Result : GL_Value         :=
-        GM_Ref (Pointer_Cast (IR_Builder, +V, +MD, Name), GT, MD, V);
+      Result : GL_Value         := GM_Ref (+V, GT, MD, V);
 
    begin
       Initialize_TBAA_If_Changed (Result, V);
       return Result;
    end Ptr_To_Array_Ref;
-
-   ----------------
-   -- Ptr_To_Ref --
-   ----------------
-
-   function Ptr_To_Ref (V, T : GL_Value; Name : String := "") return GL_Value
-   is
-      MD     : constant MD_Type := Pointer_Type (Type_Of (T));
-      Result : GL_Value :=
-        GM_Ref (Pointer_Cast (IR_Builder, +V, +MD, Name),
-                Full_Designated_GL_Type (T), MD, V);
-
-   begin
-      Initialize_TBAA_If_Changed (Result, V);
-      return Result;
-   end Ptr_To_Ref;
-
-   -------------------------
-   -- Ptr_To_Relationship --
-   -------------------------
-
-   function Ptr_To_Relationship
-     (V    : GL_Value;
-      GT   : GL_Type;
-      R    : GL_Relationship;
-      Name : String := "") return GL_Value
-   is
-      MD     : constant MD_Type := Type_For_Relationship (GT, R);
-      Result : GL_Value         :=
-        GM (Pointer_Cast (IR_Builder, +V, +MD, Name), GT, MD, R, V);
-
-   begin
-      Initialize_TBAA_If_Changed (Result, V);
-      return Result;
-   end Ptr_To_Relationship;
-
-   -------------------------
-   -- Ptr_To_Relationship --
-   -------------------------
-
-   function Ptr_To_Relationship
-     (V, T : GL_Value;
-      R    : GL_Relationship;
-      Name : String := "") return GL_Value
-   is
-      MD     : constant MD_Type := Type_For_Relationship (T, R);
-      Result : GL_Value         :=
-        GM (Pointer_Cast (IR_Builder, +V, +MD, Name), Related_Type (T),
-            MD, R, V);
-
-   begin
-      Initialize_TBAA_If_Changed (Result, V);
-      return Result;
-   end Ptr_To_Relationship;
 
    ---------------------
    -- MD_From_Indices --
@@ -588,22 +527,15 @@ package body GNATLLVM.Instructions is
          end if;
       end if;
 
-      --  If either operand or the result isn't a constant integer, if this
-      --  is a modular integer type, or if we already had an overflow, we
-      --  don't have to test for overflow.
-      --  ???  We can't currently test for overflow if wider than ULL.
+      --  Check for overflow if required
 
-      if not Is_A_Constant_Int (LHS) or else not Is_A_Constant_Int (RHS)
-        or else not Is_A_Constant_Int (Result) or else Overflowed (Result)
-        or else Is_Modular_Integer_Type (Result)
-        or else Esize (Result) > ULL'Size
-      then
+      if No_Overflow_Test (Result, LHS, RHS) then
          return Result;
 
       --  Otherwise, test for overflow. Note that, unlike in C, LLVM
       --  defines the result if an overflow occurs (mod 2**N), so we can
       --  safely do post-operation testing that we couldn't do if this were
-      --  the C addition operation. The unsigned case is simple
+      --  the C addition operation. The unsigned case is simple.
 
       elsif Is_Unsigned_Type (Result) then
          declare
@@ -674,16 +606,9 @@ package body GNATLLVM.Instructions is
           then Alignment (LHS) * Alignment (RHS) / BPU
           else Max_Valid_Align / BPU));
 
-      --  If either operand or the result isn't a constant integer, if this
-      --  is a modular integer type, or if we already had an overflow, we
-      --  don't have to test for overflow.
-      --  ???  We can't currently test for overflow if wider than ULL.
+      --  Perform overflow test unless there's a reason to omit it
 
-      if not Is_A_Constant_Int (LHS) or else not Is_A_Constant_Int (RHS)
-        or else not Is_A_Constant_Int (Result) or else Overflowed (Result)
-        or else Is_Modular_Integer_Type (Result)
-        or else Esize (Result) > ULL'Size
-      then
+      if No_Overflow_Test (Result, LHS, RHS) then
          return Result;
 
       else
@@ -740,6 +665,10 @@ package body GNATLLVM.Instructions is
          Set_Alignment (Result, Alignment (LHS) / 4);
       elsif Is_Const_Int_Value (RHS, 8) then
          Set_Alignment (Result, Alignment (LHS) / 8);
+      elsif Is_Const_Int_Value (RHS, 16) then
+         Set_Alignment (Result, Alignment (LHS) / 16);
+      elsif Is_Const_Int_Value (RHS, 32) then
+         Set_Alignment (Result, Alignment (LHS) / 32);
       else
          Clear_Alignment (Result);
       end if;
@@ -831,34 +760,29 @@ package body GNATLLVM.Instructions is
    ---------------------
 
    function Trunc_Overflowed (V, Result : GL_Value) return Boolean is
-      Bitsize : constant Integer := Integer (Get_Scalar_Bit_Size (Result));
+      Bitsize : constant Integer := Integer (Get_Scalar_Size (Result));
 
    begin
-      --  If this is a modular type or the input or output isn't an integer,
-      --  we can't have an overlow (the output should be an integer if the
-      --  input is, but let's check anyway).
+      --  If we can omit an overflow test or the input and output are the
+      --  same, we have no overflow.
 
-      if Is_Modular_Integer_Type (Result) or else not Is_A_Constant_Int (V)
-        or else not Is_A_Constant_Int (Result)
-
-        --  If the values of the old and new constants are the same, there's
-        --  no overflow.
-
+      if No_Overflow_Test (Result, V)
         or else Is_Const_Int_Values_Equal (V, Result)
       then
          return False;
 
-      --  At this point, we have a non-modular type and the values differ.
-      --  That's an overflow if we have a signed type.
+         --  At this point, we have a type where we must check for overflow
+         --  and the values differ.  That's an overflow if we have a signed
+         --  type.
 
       elsif not Is_Unsigned_Type (Result) then
          return True;
 
-      --  Otherwise, we could have an issue because LLVM views all constants
-      --  as sign-extended, so if the high-order bit is set, it'll extend
-      --  the sign all the way out. We check for this by masking the
-      --  value to its width. But don't do this unless we have data (not
-      --  "unknown"
+         --  Otherwise, we could have an issue because LLVM views all constants
+         --  as sign-extended, so if the high-order bit is set, it'll extend
+         --  the sign all the way out. We check for this by masking the
+         --  value to its width. But don't do this unless we have data (not
+         --  "unknown"
 
       elsif Is_Data (V) then
          declare
@@ -870,7 +794,7 @@ package body GNATLLVM.Instructions is
             return not Is_Const_Int_Values_Equal (V, Masked_Result);
          end;
 
-      --  Otherwise, no overflow could have occurred
+         --  Otherwise, no overflow could have occurred
 
       else
          return False;
@@ -1028,6 +952,11 @@ package body GNATLLVM.Instructions is
          then
             Set_TBAA_Type (Result, No_Metadata_T);
          end if;
+
+         --  If both sides overflowed, we know the result will
+
+         Mark_Overflowed
+           (Result, Overflowed (C_Then) and then Overflowed (C_Else));
 
          return Result;
       end if;
@@ -1257,11 +1186,10 @@ package body GNATLLVM.Instructions is
    ---------------------------
 
    procedure Create_Lifetime_Start (Ptr, Size : GL_Value) is
-      Byte_Size : constant GL_Value :=
-        Convert (To_Bytes (Size), Int_64_GL_Type);
+      Our_Size : constant GL_Value := Convert (Size, Int_64_GL_Type);
 
    begin
-      Discard (Create_Lifetime_Start (IR_Builder, +Ptr, +Byte_Size));
+      Discard (Create_Lifetime_Start (IR_Builder, +Ptr, +Our_Size));
    end Create_Lifetime_Start;
 
    -------------------------
@@ -1269,11 +1197,10 @@ package body GNATLLVM.Instructions is
    -------------------------
 
    procedure Create_Lifetime_End (Ptr, Size : GL_Value) is
-      Byte_Size : constant GL_Value :=
-        Convert (To_Bytes (Size), Int_64_GL_Type);
+      Our_Size : constant GL_Value := Convert (Size, Int_64_GL_Type);
 
    begin
-      Discard (Create_Lifetime_End (IR_Builder, +Ptr, +Byte_Size));
+      Discard (Create_Lifetime_End (IR_Builder, +Ptr, +Our_Size));
    end Create_Lifetime_End;
 
    ----------------------------
@@ -1283,7 +1210,7 @@ package body GNATLLVM.Instructions is
    procedure Create_Invariant_Start
      (Ptr : GL_Value; Size : GL_Value := No_GL_Value)
    is
-      Byte_Size : Value_T;
+      Our_Size : Value_T;
 
    begin
       --  If we don't have a 64-bit type, we can't make invariant lifetime
@@ -1293,11 +1220,10 @@ package body GNATLLVM.Instructions is
          return;
       end if;
 
-      Byte_Size := (if   Present (Size)
-                    then +Convert (To_Bytes (Size), Int_64_GL_Type)
-                    else No_Value_T);
+      Our_Size := (if   Present (Size) then +Convert (Size, Int_64_GL_Type)
+                   else No_Value_T);
 
-      Discard (Create_Invariant_Start (IR_Builder, +Ptr, Byte_Size));
+      Discard (Create_Invariant_Start (IR_Builder, +Ptr, Our_Size));
    end Create_Invariant_Start;
 
    ---------------------------
@@ -1501,15 +1427,15 @@ package body GNATLLVM.Instructions is
       MD             : constant MD_Type         := Designated_Type_Of (Ptr);
       --  The LLVM type that will be loaded by this instruction
 
-      Result_Bits    : constant Nat             :=
-        (if Is_Data (New_R) then Nat (Get_Scalar_Bit_Size (MD)) else 0);
+      Result_Bits    : constant ULL             :=
+        (if Is_Data (New_R) then Get_Type_Size (MD) else 0);
       --  Size in bits that will be loaded by this instruction
 
       Special_Atomic : constant Boolean         :=
         Is_Data (New_R) and then Is_Atomic (Ptr)
           and then not Atomic_Kind (MD)
           and then Result_Bits /= 0
-          and then Nat'(Get_Type_Alignment (Load_GT)) >= Result_Bits;
+          and then ULL (Nat'(Get_Type_Alignment (Load_GT))) >= Result_Bits;
       --  True if this is an atomic reference that LLVM can't handle
       --  directly.
 
@@ -1517,14 +1443,7 @@ package body GNATLLVM.Instructions is
         (if Special_Atomic then Int_Ty (Result_Bits) else MD);
       --  Type that Ptr_Val will have
 
-      Equiv_MD       : constant MD_Type          :=
-        (if Special_Atomic then Pointer_Type (Ptr_MD) else No_MD_Type);
-      --  Pointer to integer type with size matching that of the type
-      --  to be loaded
-
-      Ptr_Val        : Value_T                 :=
-        (if   Special_Atomic
-         then Pointer_Cast (IR_Builder, +Ptr, +Equiv_MD, "") else +Ptr);
+      Ptr_Val        : Value_T                  := +Ptr;
       --  Address of item to load
 
       Load_Inst : Value_T;
@@ -1549,7 +1468,7 @@ package body GNATLLVM.Instructions is
 
       elsif Has_SM_Copy_From (Ptr) then
          Result := G_From (Alloca (IR_Builder, +Ptr_MD, ""), Ptr);
-         Call_SM_Copy_From (Result, Ptr, To_Bytes (Get_Type_Size (+MD)));
+         Call_SM_Copy_From (Result, Ptr, Get_Type_Size_In_Bytes (MD));
          Ptr_Val := +Result;
       end if;
 
@@ -1569,8 +1488,7 @@ package body GNATLLVM.Instructions is
          declare
             Memory     : constant GL_Value := Allocate_For_Type (Load_GT);
             Store_Inst : constant Value_T  :=
-              Build_Store (IR_Builder, Load_Inst,
-                           Pointer_Cast (IR_Builder, +Memory, +Equiv_MD, ""));
+              Build_Store (IR_Builder, Load_Inst, +Memory);
             Align      : constant unsigned :=
               unsigned (To_Bytes (Alignment (Ptr)));
 
@@ -1596,18 +1514,13 @@ package body GNATLLVM.Instructions is
    procedure Store (Expr, Ptr : GL_Value) is
       GT             : constant GL_Type := Related_Type (Expr);
       MD             : constant MD_Type := Type_Of (Expr);
-      Result_Bits    : constant Nat     :=
-        (if Is_Data (Expr) then Nat (Get_Scalar_Bit_Size (MD)) else 0);
+      Result_Bits    : constant ULL     :=
+        (if Is_Data (Expr) then Get_Type_Size (MD) else 0);
       Special_Atomic : constant Boolean :=
         Is_Data (Expr) and then Is_Atomic (Ptr) and then not Atomic_Kind (MD)
-          and then Nat'(Get_Type_Alignment (GT)) >= Result_Bits;
+          and then ULL (Nat'(Get_Type_Alignment (GT))) >= Result_Bits;
       Equiv_MD       : constant MD_Type :=
         (if   Special_Atomic then Int_Ty (Result_Bits) else No_MD_Type);
-      Ptr_MD         : constant MD_Type :=
-        (if Special_Atomic then Pointer_Type (Equiv_MD) else No_MD_Type);
-      Ptr_Val        : constant Value_T :=
-        (if   Special_Atomic then Pointer_Cast (IR_Builder, +Ptr, +Ptr_MD, "")
-         else +Ptr);
       Val_To_Store   : Value_T          := +Expr;
       Store_Inst     : Value_T;
       Memory         : GL_Value;
@@ -1625,8 +1538,7 @@ package body GNATLLVM.Instructions is
 
       if Has_SM_Copy_To (Ptr) then
          Call_SM_Copy_To (Ptr, Expr,
-                          To_Bytes (Get_Type_Size
-                                      (+Designated_Type_Of (Ptr))));
+                          Get_Type_Size_In_Bytes (Designated_Type_Of (Ptr)));
          return;
 
       --  If this is a special atomic store, allocate a temporary, store
@@ -1636,9 +1548,7 @@ package body GNATLLVM.Instructions is
       elsif Special_Atomic then
          Memory := Allocate_For_Type (GT);
          Discard (Build_Store (IR_Builder, Val_To_Store, +Memory));
-         Val_To_Store := Load_2 (IR_Builder, +Equiv_MD,
-                                 Pointer_Cast (IR_Builder, +Memory,
-                                               +Ptr_MD, ""), "");
+         Val_To_Store := Load_2 (IR_Builder, +Equiv_MD, +Memory, "");
       end if;
 
       --  If we're emitting C and this is a zero-sized store do nothing.
@@ -1651,7 +1561,7 @@ package body GNATLLVM.Instructions is
       --  Otherwise, do the actual store and set the attributes
 
       else
-         Store_Inst := Build_Store (IR_Builder, Val_To_Store, Ptr_Val);
+         Store_Inst := Build_Store (IR_Builder, Val_To_Store, +Ptr);
          Add_Flags_To_Instruction (Store_Inst, Ptr, Special_Atomic);
       end if;
    end Store;
@@ -1719,6 +1629,24 @@ package body GNATLLVM.Instructions is
                 Boolean_And_Data);
    end Atomic_Cmp_Xchg;
 
+   -----------------------------
+   -- Struct_Return_Attribute --
+   -----------------------------
+
+   function Struct_Return_Attribute (MD : MD_Type) return Attribute_T is
+     (Create_Type_Attribute (Get_Global_Context,
+                             Get_Enum_Attribute_Kind_For_Name ("sret", 4),
+                             +MD));
+
+   ---------------------------------
+   -- Add_Struct_Return_Attribute --
+   ---------------------------------
+
+   procedure Add_Struct_Return_Attribute (Func : GL_Value; MD : MD_Type) is
+   begin
+      Add_Attribute_At_Index (+Func, 1, Struct_Return_Attribute (MD));
+   end Add_Struct_Return_Attribute;
+
    -------------------
    -- Call_Internal --
    ------------------
@@ -1727,13 +1655,19 @@ package body GNATLLVM.Instructions is
      (Func   : GL_Value;
       Fn_T   : Type_T;
       Args   : GL_Value_Array;
-      Name   : String := "") return Value_T
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location;
+      SRet   : MD_Type    := No_MD_Type) return Value_T
    is
       LLVM_Func   : constant Value_T       := +Func;
       GT          : constant GL_Type       := Related_Type (Func);
       LLVM_Conv   : constant Call_Conv_T   :=
-        (if   Is_A_Function (Func) then Get_Function_Call_Conv (LLVM_Func)
-         else GNAT_To_LLVM_Convention (Convention (GT)));
+        (if    Is_A_Function (Func) then Get_Function_Call_Conv (LLVM_Func)
+         elsif Ekind (GT) = E_Subprogram_Type
+         then  GNAT_To_LLVM_Convention (Convention (GT))
+         elsif Present (E) then GNAT_To_LLVM_Convention (Convention (E))
+         else  C_Call_Conv);
       No_Raise    : constant Boolean       :=
         No_Exception_Propagation_Active
           or else (Is_A_Function (Func) and then Does_Not_Throw (Func));
@@ -1781,6 +1715,25 @@ package body GNATLLVM.Instructions is
                               Arg_Values'Address, Arg_Values'Length, Name);
       end if;
 
+      if Present (SRet) then
+         Add_Call_Site_Attribute (Call_Inst, 1,
+                                  Struct_Return_Attribute (SRet));
+      end if;
+
+      --  If we have an entity, use it to derive the integer extension
+      --  attributes needed for the ABI.
+
+      if Present (E) then
+         Add_Subprogram_Extension_Attributes (Call_Inst, E, Call_Site => True);
+
+      --  Otherwise, we may still be able to get the required attributes from
+      --  the LLVM function declaration. This is the case for generated calls
+      --  to imported C functions like the last-chance handler.
+
+      elsif Is_A_Function (Func) then
+         Copy_Integer_Extension_Attributes (LLVM_Func, Call_Inst, Args'Length);
+      end if;
+
       --  If we found a parameter that was an activation record, mark it
 
       if Act_Param >= 0
@@ -1804,6 +1757,27 @@ package body GNATLLVM.Instructions is
          Set_Instruction_Call_Conv (Call_Inst, LLVM_Conv);
       end if;
 
+      --  For the call-graph section, tag the call with CG_Loc, the source
+      --  location of the call as Emit_Call saw it. Only a call that is
+      --  indirect in the emitted IR is tagged.
+      --  A post-optimization walk turns the tag into an "__indirect_call" edge
+      --  attributed to the function that ends up containing the call.
+      --  We use the logical line number, which is what Exp_CG uses for the
+      --  dispatching descriptors.
+
+      if Call_Graph_Section and then CG_Loc > No_Location then
+         declare
+            SI : constant Source_File_Index := Get_Source_File_Index (CG_Loc);
+
+         begin
+            Set_Indirect_Call_Location
+              (Call_Inst,
+               Get_Name_String (Debug_Source_Name (SI)),
+               Get_Logical_Line_Number (CG_Loc),
+               Get_Column_Number (CG_Loc));
+         end;
+      end if;
+
       return Call_Inst;
    end Call_Internal;
 
@@ -1815,10 +1789,13 @@ package body GNATLLVM.Instructions is
      (Func   : GL_Value;
       Fn_MD  : MD_Type;
       Args   : GL_Value_Array;
-      Name   : String := "") return GL_Value
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location) return GL_Value
    is
      (Initialize_TBAA
-        (Initialize_Alignment (G (Call_Internal (Func, +Fn_MD, Args, Name),
+        (Initialize_Alignment (G (Call_Internal (Func, +Fn_MD, Args, Name, E,
+                                                 CG_Loc),
                                   Return_GL_Type (Func),
                                   Return_Type (Fn_MD))),
          For_Aliased));
@@ -1828,14 +1805,17 @@ package body GNATLLVM.Instructions is
    ----------
 
    function Call
-     (Func  : GL_Value;
-      Fn_MD : MD_Type;
-      Args  : GL_Value_Array;
-      GT    : GL_Type;
-      Name  : String := "") return GL_Value
+     (Func   : GL_Value;
+      Fn_MD  : MD_Type;
+      Args   : GL_Value_Array;
+      GT     : GL_Type;
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location) return GL_Value
    is
      (Initialize_TBAA
-        (Initialize_Alignment (G (Call_Internal (Func, +Fn_MD, Args, Name),
+        (Initialize_Alignment (G (Call_Internal (Func, +Fn_MD, Args, Name, E,
+                                                 CG_Loc),
                                   GT, Fn_Return_Type (Func))),
          For_Aliased));
 
@@ -1844,14 +1824,16 @@ package body GNATLLVM.Instructions is
    ----------
 
    function Call
-     (Func : GL_Value;
-      Args : GL_Value_Array;
-      Name : String := "") return GL_Value
+     (Func   : GL_Value;
+      Args   : GL_Value_Array;
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location) return GL_Value
    is
      (Initialize_TBAA
         (Initialize_Alignment (G (Call_Internal
                                     (Func, Get_Function_Type (Func), Args,
-                                     Name),
+                                     Name, E, CG_Loc),
                                   Return_GL_Type (Func),
                                   Fn_Return_Type (Func))),
          For_Aliased));
@@ -1864,10 +1846,13 @@ package body GNATLLVM.Instructions is
      (Func   : GL_Value;
       Fn_MD  : MD_Type;
       Args   : GL_Value_Array;
-      Name   : String := "") return GL_Value
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location) return GL_Value
    is
      (Initialize_TBAA
-        (Initialize_Alignment (G_Ref (Call_Internal (Func, +Fn_MD, Args, Name),
+        (Initialize_Alignment (G_Ref (Call_Internal (Func, +Fn_MD, Args,
+                                                     Name, E, CG_Loc),
                                       Return_GL_Type (Func),
                                       Return_Type (Fn_MD))),
          For_Aliased));
@@ -1881,10 +1866,13 @@ package body GNATLLVM.Instructions is
       Fn_MD  : MD_Type;
       Args   : GL_Value_Array;
       R      : GL_Relationship;
-      Name   : String := "") return GL_Value
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location) return GL_Value
    is
      (Initialize_TBAA
-        (Initialize_Alignment (G (Call_Internal (Func, +Fn_MD, Args, Name),
+        (Initialize_Alignment (G (Call_Internal (Func, +Fn_MD, Args, Name, E,
+                                                 CG_Loc),
                                   Return_GL_Type (Func), Return_Type (Fn_MD),
                                   R)),
          For_Aliased));
@@ -1894,15 +1882,17 @@ package body GNATLLVM.Instructions is
    -----------------------
 
    function Call_Relationship
-     (Func : GL_Value;
-      Args : GL_Value_Array;
-      R    : GL_Relationship;
-      Name : String := "") return GL_Value
+     (Func   : GL_Value;
+      Args   : GL_Value_Array;
+      R      : GL_Relationship;
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location) return GL_Value
    is
      (Initialize_TBAA
         (Initialize_Alignment (G (Call_Internal
                                     (Func, Get_Function_Type (Func),
-                                     Args, Name),
+                                     Args, Name, E, CG_Loc),
                                   Return_GL_Type (Func),
                                   Fn_Return_Type (Func), R)),
          For_Aliased));
@@ -1912,9 +1902,14 @@ package body GNATLLVM.Instructions is
    ----------
 
    procedure Call
-     (Func : GL_Value; Args : GL_Value_Array; Name : String := "") is
+     (Func   : GL_Value;
+      Args   : GL_Value_Array;
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location) is
    begin
-      Discard (Call_Internal (Func, Get_Function_Type (Func), Args, Name));
+      Discard (Call_Internal (Func, Get_Function_Type (Func), Args, Name, E,
+                              CG_Loc));
    end Call;
 
    ----------
@@ -1925,10 +1920,13 @@ package body GNATLLVM.Instructions is
      (Func   : GL_Value;
       Fn_MD  : MD_Type;
       Args   : GL_Value_Array;
-      Name   : String := "")
+      Name   : String     := "";
+      E      : Entity_Id  := Empty;
+      CG_Loc : Source_Ptr := No_Location;
+      SRet   : MD_Type    := No_MD_Type)
    is
    begin
-      Discard (Call_Internal (Func, +Fn_MD, Args, Name));
+      Discard (Call_Internal (Func, +Fn_MD, Args, Name, E, CG_Loc, SRet));
    end Call;
 
    ------------------
@@ -2024,6 +2022,34 @@ package body GNATLLVM.Instructions is
       GNATLLVM.Wrapper.Build_Wasm_Rethrow (IR_Builder, Pad, Unwind_BB);
    end Build_Wasm_Rethrow;
 
+   ----------------------
+   -- Asm_Operand_Type --
+   ----------------------
+
+   function Asm_Operand_Type (GT : GL_Type) return GL_Type is
+   begin
+      if Is_Integer_Type (GT) then
+         declare
+            Size     : constant Nat := Get_Scalar_Size (GT);
+            Asm_Size : constant Nat :=
+              (case Size is
+                 when 1 .. 8   => 8,
+                 when 9 .. 16  => 16,
+                 when 17 .. 32 => 32,
+                 when 33 .. 64 => 64,
+                 when others   => Size);
+
+         begin
+            if Size /= Asm_Size then
+               return Full_GL_Type
+                 (Stand_Type (Asm_Size, Is_Unsigned_For_Convert (GT)));
+            end if;
+         end;
+      end if;
+
+      return GT;
+   end Asm_Operand_Type;
+
    ----------------
    -- Inline_Asm --
    ----------------
@@ -2039,7 +2065,8 @@ package body GNATLLVM.Instructions is
    is
       GT        : GL_Type :=
         (if   Present (Output_Value)
-         then Primitive_GL_Type (Full_Etype (Output_Value))
+         then Asm_Operand_Type
+                (Primitive_GL_Type (Full_Etype (Output_Value)))
          else Void_GL_Type);
       MD        : MD_Type  :=
         (if Present (Output_Value) then Type_Of (GT) else Void_Ty);
@@ -2047,13 +2074,15 @@ package body GNATLLVM.Instructions is
 
    begin
       if Is_Record_Type (GT) then
+
          --  LLVM doesn't allow struct return types for inline assembly.
          --  Therefore, if GT is a record, we need to use the equivalent
          --  integer type for the return value, and then pointer-cast when
          --  storing the result.
 
          declare
-            GT_Bits : constant Nat := Nat (Get_Scalar_Bit_Size (GT));
+            GT_Bits : constant ULL := Get_Type_Size (GT);
+
          begin
             if GT_Bits not in 32 | 64 then
                Error_Msg_N ("unsupported Asm output", Output_Value);
@@ -2074,22 +2103,5 @@ package body GNATLLVM.Instructions is
                                   Is_Stack_Align),
                 GT, Pointer_Type (Fn_MD), Reference_To_Subprogram);
    end Inline_Asm;
-
-   -------------------------
-   -- Get_Pointer_Address --
-   -------------------------
-
-   function Get_Pointer_Address (Ptr : GL_Value) return GL_Value is
-     (G (+Call (Get_Get_Address_Fn, (1 => Bit_Cast (Ptr, Void_Ptr_MD))),
-          Address_GL_Type, Address_MD));
-
-   -------------------------
-   -- Set_Pointer_Address --
-   -------------------------
-
-   function Set_Pointer_Address (Ptr, Addr : GL_Value) return GL_Value is
-     (Bit_Cast (Call (Get_Set_Address_Fn,
-                      (1 => Bit_Cast (Ptr, Void_Ptr_MD), 2 => Addr)),
-                Ptr));
 
 end GNATLLVM.Instructions;

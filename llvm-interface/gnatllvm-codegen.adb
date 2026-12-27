@@ -20,6 +20,7 @@ with Ada.Directories;
 with Ada.Strings.Fixed; use Ada.Strings.Fixed;
 with Interfaces;
 with Interfaces.C;      use Interfaces.C;
+with Interfaces.C.Strings;
 with System;            use System;
 with System.OS_Lib;     use System.OS_Lib;
 
@@ -34,6 +35,7 @@ with CCG; use CCG;
 
 with Debug;    use Debug;
 with Errout;   use Errout;
+with Exp_CG;   use Exp_CG;
 with Set_Targ; use Set_Targ;
 with Lib;      use Lib;
 with Opt;      use Opt;
@@ -49,14 +51,6 @@ with GNATLLVM.Utils;   use GNATLLVM.Utils;
 with GNATLLVM.Wrapper; use GNATLLVM.Wrapper;
 
 package body GNATLLVM.Codegen is
-
-   package Switches is new Table.Table
-     (Table_Component_Type => String_Access,
-      Table_Index_Type     => Interfaces.C.int,
-      Table_Low_Bound      => 1,
-      Table_Initial        => 5,
-      Table_Increment      => 1,
-      Table_Name           => "Switches");
 
    Target_Triple_Set             : Boolean := False;
    PIC_PIE_Set                   : Boolean := False;
@@ -84,8 +78,42 @@ package body GNATLLVM.Codegen is
    --  Set by -f[no-]emulated-tls and -mtls-dialect=: 1 to use emulated TLS
    --  or TLS descriptors, 0 not to, -1 for the target triple's default
 
+   For_LLVM                       : Boolean := False;
+   --  True if the next switch is directly for LLVM
+
    procedure Process_Switch (S : String);
    --  Process one command-line switch
+
+   procedure Asm_Diagnostic
+     (Location : ULL;
+      Message  : Interfaces.C.Strings.chars_ptr;
+      Warning  : Interfaces.C.int)
+     with Convention => C;
+   --  Report an LLVM inline asm diagnostic at its GNAT source location. This
+   --  procedure is meant to be called via LLVM's diagnostics machinery.
+
+   --------------------
+   -- Asm_Diagnostic --
+   --------------------
+
+   procedure Asm_Diagnostic
+     (Location : ULL;
+      Message  : Interfaces.C.Strings.chars_ptr;
+      Warning  : Interfaces.C.int)
+   is
+      Text : constant String := Interfaces.C.Strings.Value (Message);
+
+   begin
+      Error_Msg_Strlen := Natural'Min (Text'Length, Error_Msg_String'Length);
+      Error_Msg_String (1 .. Error_Msg_Strlen) :=
+        Text (Text'First .. Text'First + Error_Msg_Strlen - 1);
+      Error_Msg ((if Warning /= 0 then "??~" else "~"),
+                 Source_Ptr (Location));
+   end Asm_Diagnostic;
+
+   function Add_Maybe_With_Comma (S1, S2 : String) return String is
+     (if S1 = "" or else S2 = "" then S1 & S2 else S1 & "," & S2);
+   --  Concatenate S1 and S2, putting a comma in between if neither is empty
 
    --------------------------
    -- Initialize_GNAT_LLVM --
@@ -114,13 +142,15 @@ package body GNATLLVM.Codegen is
       Idx     : Natural;
       To_Free : String_Access    := null;
 
-      function Add_Maybe_With_Comma (S1, S2 : String) return String is
-        ((if S1 = "" then S1 else S1 & ",") & S2);
-      --  Concatenate S1 and S2, putting a comma in between if S1 is empty
-
    begin
       --  ??? At some point, this and Is_Back_End_Switch need to have
       --  some sort of common code.
+
+      if For_LLVM then
+         Switches.Append (new String'(S));
+         For_LLVM := False;
+         return;
+      end if;
 
       if Len > 0 and then S (First) /= '-' then
          if Is_Regular_File (S) then
@@ -142,6 +172,8 @@ package body GNATLLVM.Codegen is
          Use_GNAT_Allocs := True;
       elsif S = "-gdwarf-aranges" then
          Switches.Append (new String'("-generate-arange-section"));
+      elsif S = "-gdwarf-5" then
+         Dwarf_Version := 5;
       elsif S = "-g"
         or else (Starts_With (S, "-g") and then not Starts_With (S, "-gnat"))
       then
@@ -149,6 +181,28 @@ package body GNATLLVM.Codegen is
          Emit_Full_Debug_Info := True;
       elsif S = "-fstack-check" then
          Do_Stack_Check := True;
+      elsif S = "-fexperimental-call-graph-section" then
+
+         --  Both section switches emit extra sections and metadata, and never
+         --  change the code we generate.
+         --  A library built with them is therefore byte-identical to one
+         --  built without, which is what lets the call-graph data delivered
+         --  for a runtime describe the shipped runtime exactly.
+         --  However, an analysis build that wants GNAT Stack's frame sums
+         --  to be tight (and comparable with GCC-based GNAT) need to pass
+         --  -fno-optimize-sibling-calls as well.
+
+         Call_Graph_Section := True;
+      elsif S = "-fstack-size-section" then
+         Stack_Size_Section := True;
+      elsif S = "-ffunction-sections" then
+         Function_Sections := True;
+      elsif S = "-fno-function-sections" then
+         Function_Sections := False;
+      elsif S = "-fdata-sections" then
+         Data_Sections := True;
+      elsif S = "-fno-data-sections" then
+         Data_Sections := False;
       elsif S = "-fshort-enums" then
          Short_Enums := True;
       elsif S = "-foptimize-ir" then
@@ -206,7 +260,6 @@ package body GNATLLVM.Codegen is
       elsif Starts_With (S, "-mabi=") then
          To_Free         := ABI;
          ABI             := new String'(Switch_Value (S, "-mabi="));
-         Tagged_Pointers := ABI.all = "purecap";
 
       --  Thread-local storage model, as in Clang: -femulated-tls and
       --  -fno-emulated-tls override the triple's default, and
@@ -228,11 +281,17 @@ package body GNATLLVM.Codegen is
          DSO_Preemptable := True;
       elsif S = "-mdso-local" then
          DSO_Preemptable := False;
-      elsif S in "-mcode-model=small" | "-mcmodel=small" then
+      elsif S in "-mcode-model=small"
+               | "-mcmodel=small"
+               | "-mcmodel=medlow"
+      then
          Code_Model := Code_Model_Small;
       elsif S in "-mcode-model=kernel" | "-mcmodel=kernel" then
          Code_Model := Code_Model_Kernel;
-      elsif S in "-mcode-model=medium" | "-mcmodel=medium" then
+      elsif S in "-mcode-model=medium"
+               | "-mcmodel=medium"
+               | "-mcmodel=medany"
+      then
          Code_Model := Code_Model_Medium;
       elsif S in "-mcode-model=large" | "-mcmodel=large" then
          Code_Model := Code_Model_Large;
@@ -248,6 +307,14 @@ package body GNATLLVM.Codegen is
          Reloc_Mode := Reloc_Default;
       elsif S = "-mno-implicit-float" then
          No_Implicit_Float := True;
+      elsif S = "-mno-red-zone" then
+         No_Red_Zone := True;
+      elsif S = "-mred-zone" then
+         No_Red_Zone := False;
+      elsif S = "-menable-experimental-extensions" then
+         Enable_Experimental_Extensions := True;
+      elsif S = "-mllvm" then
+         For_LLVM := True;
 
       --  We support -mXXX and -mno-XXX by adding +XXX or -XXX, respectively,
       --  to the list of features.
@@ -404,6 +471,9 @@ package body GNATLLVM.Codegen is
                   Enable_Fuzzer := True;
                elsif Sanitizers (Current_Start .. Current_End) = "address" then
                   Enable_Address_Sanitizer := True;
+               elsif Sanitizers (Current_Start .. Current_End) = "hwaddress"
+               then
+                  Enable_HW_Address_Sanitizer := True;
                else
                   Early_Error
                     ("unsupported sanitizer: " &
@@ -445,6 +515,29 @@ package body GNATLLVM.Codegen is
          end;
       elsif Starts_With (S, "-fpass-plugin=") then
          Plugins.Append (new String'(Switch_Value (S, "-fpass-plugin=")));
+      elsif S = "-fcf-protection" then
+         Protect_Branches := True;
+         Protect_Returns  := True;
+      elsif Starts_With (S, "-fcf-protection=") then
+         declare
+            Mode : constant String := Switch_Value (S, "-fcf-protection=");
+         begin
+            if Mode = "full" then
+               Protect_Branches := True;
+               Protect_Returns  := True;
+            elsif Mode = "branch" then
+               Protect_Branches := True;
+               Protect_Returns  := False;
+            elsif Mode = "return" then
+               Protect_Branches := False;
+               Protect_Returns  := True;
+            elsif Mode = "none" then
+               Protect_Branches := False;
+               Protect_Returns  := False;
+            else
+               Early_Error ("invalid control-flow protection mode " & Mode);
+            end if;
+         end;
       elsif Starts_With (S, "-llvm-") then
          Switches.Append (new String'(Switch_Value (S, "-llvm")));
       elsif C_Process_Switch (S) then
@@ -461,7 +554,10 @@ package body GNATLLVM.Codegen is
    -----------------------
 
    procedure Scan_Command_Line is
+      LLVM_Major_Version : aliased unsigned;
    begin
+      Get_Version (LLVM_Major_Version'Access, null, null);
+
       --  Scan command line for relevant switches and initialize LLVM
       --  target.
 
@@ -480,21 +576,21 @@ package body GNATLLVM.Codegen is
       --  absence of explicit configuration.
 
       if not Loop_Vectorization_Set then
-#if LLVM_Version_Major > 19 then
-         Loop_Vectorization :=
-           (Code_Opt_Level > 1 and then Size_Opt_Level < 2);
-#else
-         Loop_Vectorization := False;
-#end if;
+         if LLVM_Major_Version > 19 then
+            Loop_Vectorization :=
+              (Code_Opt_Level > 1 and then Size_Opt_Level < 2);
+         else
+            Loop_Vectorization := False;
+         end if;
       end if;
 
       if not SLP_Vectorization_Set then
-#if LLVM_Version_Major > 19 then
-         SLP_Vectorization :=
-           (Code_Opt_Level > 1 or else Size_Opt_Level > 1);
-#else
-         SLP_Vectorization := False;
-#end if;
+         if LLVM_Major_Version > 19 then
+            SLP_Vectorization :=
+              (Code_Opt_Level > 1 or else Size_Opt_Level > 1);
+         else
+            SLP_Vectorization := False;
+         end if;
       end if;
 
       --  If emitting C, change some other defaults
@@ -541,14 +637,6 @@ package body GNATLLVM.Codegen is
 
       if Index (Normalized_Target_Triple.all, "-android") /= 0 then
          Direct_Access_External_Data := False;
-      end if;
-
-      if Tagged_Pointers then
-
-         --  The merge-functions pass currently can't handle architectures
-         --  where the size type doesn't have pointer length.
-
-         Merge_Functions := False;
       end if;
    end Scan_Command_Line;
 
@@ -658,6 +746,10 @@ package body GNATLLVM.Codegen is
       end if;
 
       SEH := Has_SEH (Normalized_Target_Triple.all);
+      Is_Windows_Target := Is_Windows (Normalized_Target_Triple.all);
+      Is_RISCV64_Target :=
+        Starts_With (Normalized_Target_Triple.all, "riscv64");
+      Need_Unwind_Tables := not Suppress_Checks;
       Force_Frame_Pointers :=
         Needs_Frame_Pointers (Normalized_Target_Triple.all);
       Enable_Execute_Stack :=
@@ -740,19 +832,60 @@ package body GNATLLVM.Codegen is
          Arch_Features : constant String :=
            Get_Features
              (Normalized_Target_Triple.all,
-              (if Arch = null then "" else Arch.all), CPU.all);
+              (if Arch = null then "" else Arch.all), CPU.all,
+              (if ABI = null then "" else ABI.all),
+              Enable_Experimental_Extensions);
          New_Features  : String_Access;
 
       begin
          if Arch_Features /= "" then
             New_Features :=
-              new String'(Arch_Features
-                          & (if Features.all = "" then "" else ",")
-                          & Features.all);
+              new String'(Add_Maybe_With_Comma (Arch_Features, Features.all));
             Free (Features);
             Features := New_Features;
          end if;
       end;
+
+      declare
+         Normalized_CPU : constant String_Access :=
+           Get_Normalized_CPU_Name (Normalized_Target_Triple.all, CPU.all);
+      begin
+         if Normalized_CPU /= null then
+            Free (CPU);
+            CPU := Normalized_CPU;
+         end if;
+      end;
+
+      --  The hardware-assisted address sanitizer replaces each global with
+      --  an alias whose address carries a tag in its top byte. The backend
+      --  must know about it and access globals via the GOT.
+      --  We follow what Clang does for this feature
+      --  (see clang/lib/Driver/SanitizerArgs.cpp).
+
+      if Enable_HW_Address_Sanitizer then
+         declare
+            New_Features : constant String :=
+              Add_Maybe_With_Comma (Features.all, "+tagged-globals");
+
+         begin
+            Free (Features);
+            Features := new String'(New_Features);
+         end;
+      end if;
+
+      if ABI.all = "" then
+         declare
+            New_ABI : constant String :=
+              Get_Target_Default_ABI (Normalized_Target_Triple.all,
+                                      (if Arch = null then "" else Arch.all),
+                                      CPU.all);
+         begin
+            if New_ABI /= "" then
+               Free (ABI);
+               ABI := new String'(New_ABI);
+            end if;
+         end;
+      end if;
 
       TM_Options := Create_Target_Machine_Options;
 
@@ -785,9 +918,55 @@ package body GNATLLVM.Codegen is
 
       Enable_Init_Array (Target_Machine);
 
-      Get_Target_C_Types
-        (Normalized_Target_Triple.all, CPU.all, ABI.all, Features.all,
-         Target_C_Types, Emit_C, Success);
+      if Enable_Address_Sanitizer and then Enable_HW_Address_Sanitizer then
+         Early_Error
+           ("invalid argument '-fsanitize=address' not allowed with "
+            & "'-fsanitize=hwaddress'");
+      end if;
+
+      if Enable_HW_Address_Sanitizer
+        and then not Has_HW_Address_Sanitizer (Normalized_Target_Triple.all)
+      then
+         Early_Error ("-fsanitize=hwaddress not supported for this target");
+      end if;
+
+      if Call_Graph_Section then
+
+         --  LLVM has a call-graph section for ELF only: on any other object
+         --  format the assembly printer dereferences a section that
+         --  MCObjectFileInfo never created. Refuse the switch rather than
+         --  crash, and refuse it here, where gnat1 exits before writing
+         --  anything.
+
+         if not Has_Call_Graph_Section (Normalized_Target_Triple.all) then
+            Early_Error
+              ("-fexperimental-call-graph-section is supported for ELF "
+               & "targets only, not " & Target_Triple.all);
+         end if;
+
+         Enable_Call_Graph_Section (Target_Machine);
+      end if;
+
+      if Stack_Size_Section then
+         Enable_Stack_Size_Section (Target_Machine);
+      end if;
+
+      if Function_Sections then
+         Enable_Function_Sections (Target_Machine);
+      end if;
+
+      if Data_Sections then
+         Enable_Data_Sections (Target_Machine);
+      end if;
+
+      Target_Info := Get_Target_Info (Normalized_Target_Triple.all, CPU.all,
+                                      ABI.all, Features.all);
+
+      if Target_Info = null then
+         Early_Error ("cannot get target information from LLVM");
+      end if;
+
+      Get_Target_C_Types (Target_Info, Target_C_Types, Emit_C, Success);
 
       if not Success then
          Early_Error ("cannot get C type information from LLVM");
@@ -810,16 +989,41 @@ package body GNATLLVM.Codegen is
       Set_Target             (Convert_Module, Normalized_Target_Triple.all);
       Set_Module_Data_Layout (Convert_Module, Module_Data_Layout);
 
+      --  Clang stores the ABI in the module for RISC-V only, so we do the same
+      --  here.
+
+      if Is_RISCV64_Target then
+         Add_Module_Flag
+           (Module, Module_Flag_Behavior_Error, "target-abi", 10,
+            MD_String_In_Context_2 (Get_Global_Context, ABI.all, ABI'Length));
+      end if;
+
       if PIC_Level > 0 then
          Set_Module_PIC_PIE (Module, PIC_Level, PIE_Level);
       end if;
 
-      if SEH then
+      if Need_Unwind_Tables then
          Set_Unwind_Tables (Module);
       end if;
 
       if Force_Frame_Pointers then
          Enable_Frame_Pointers (Module);
+      end if;
+
+      if Protect_Branches then
+         Success := Enable_Branch_Protection (Module, Target_Info);
+
+         if not Success then
+            Early_Error ("branch protection not supported for this target");
+         end if;
+      end if;
+
+      if Protect_Returns then
+         Success := Enable_Return_Protection (Module, Target_Info);
+
+         if not Success then
+            Early_Error ("return protection not supported for this target");
+         end if;
       end if;
 
       --  ??? Replace this by a parameter in system.ads or target.atp
@@ -848,6 +1052,9 @@ package body GNATLLVM.Codegen is
       Err_Msg  : aliased Ptr_Err_Msg_Type;
 
    begin
+      Install_Asm_Diagnostic_Handler
+        (Get_Global_Context, Asm_Diagnostic'Address);
+
       --  We always want to write IR, even if there were errors.
       --  First verify the translation unless we're just processing
       --  for decls.
@@ -937,22 +1144,24 @@ package body GNATLLVM.Codegen is
                if LLVM_Optimize_Module
                     (Module,
                      Target_Machine,
-                     Code_Opt_Level           => Code_Opt_Level,
-                     Size_Opt_Level           => Size_Opt_Level,
-                     Need_Loop_Info           => Emit_C,
-                     Unroll_Loops             => Unroll_Loops,
-                     Loop_Vectorization       => Loop_Vectorization,
-                     SLP_Vectorization        => SLP_Vectorization,
-                     Merge_Functions          => Merge_Functions,
-                     Prepare_For_Thin_LTO     => Prepare_For_Thin_LTO,
-                     Prepare_For_LTO          => Prepare_For_LTO,
-                     Reroll_Loops             => Reroll_Loops,
-                     Enable_Fuzzer            => Enable_Fuzzer,
-                     Enable_Address_Sanitizer => Enable_Address_Sanitizer,
-                     San_Cov_Allow_List       => San_Cov_Allow_List,
-                     San_Cov_Ignore_List      => San_Cov_Ignore_List,
-                     Pass_Plugin_Names        => Plugins_C'Address,
-                     Error_Message            => Err_Msg'Address)
+                     Code_Opt_Level              => Code_Opt_Level,
+                     Size_Opt_Level              => Size_Opt_Level,
+                     Need_Loop_Info              => Emit_C,
+                     Unroll_Loops                => Unroll_Loops,
+                     Loop_Vectorization          => Loop_Vectorization,
+                     SLP_Vectorization           => SLP_Vectorization,
+                     Merge_Functions             => Merge_Functions,
+                     Prepare_For_Thin_LTO        => Prepare_For_Thin_LTO,
+                     Prepare_For_LTO             => Prepare_For_LTO,
+                     Reroll_Loops                => Reroll_Loops,
+                     Enable_Fuzzer               => Enable_Fuzzer,
+                     Enable_Address_Sanitizer    => Enable_Address_Sanitizer,
+                     Enable_HW_Address_Sanitizer =>
+                        Enable_HW_Address_Sanitizer,
+                     San_Cov_Allow_List          => San_Cov_Allow_List,
+                     San_Cov_Ignore_List         => San_Cov_Ignore_List,
+                     Pass_Plugin_Names           => Plugins_C'Address,
+                     Error_Message               => Err_Msg'Address)
                then
                   Error_Msg_N
                     ("could not optimize: " & Get_LLVM_Error_Msg (Err_Msg),
@@ -960,6 +1169,77 @@ package body GNATLLVM.Codegen is
                end if;
             end;
          end if;
+      end if;
+
+      --  When we emit the call-graph section, put the parts of the graph
+      --  that LLVM's own sections cannot express into sections of their own.
+      --  We do it here, after the module is optimized, so the edges name the
+      --  functions that really contain the calls, and before the output is
+      --  written, so assembly output carries the sections as well.
+
+      --  They go into two sections and not one, because GNATstack has to
+      --  read a dispatching descriptor before the __indirect_call edge that
+      --  names the same source location. It matters across units
+      --  because with -gnatn a dispatching call of one unit can be inlined
+      --  into another, so the edge and the descriptor end up in different
+      --  objects and the linker is free to place them in either order.
+      --  With two sections the reader emits all descriptors before all edges,
+      --  whatever that order is.
+
+      --  Do not collect anything when the compilation is not going to write
+      --  any output, and not when we generate C code.
+
+      if Call_Graph_Section and then Code_Generation not in None | Write_C then
+         declare
+            Edges : constant String := Get_Indirect_Call_Edges (Module);
+
+         begin
+            --  The descriptors come from the front end. Exp_CG needs the
+            --  fully qualified names, which Exp_Dbug.Qualify_All_Entity_Names
+            --  has assigned before the back end was entered, so we can call
+            --  it here. gnat1drv calls it again once we return, and finds no
+            --  file open then, so it does nothing.
+
+            --  If we fail in any case below we don't want to output the object
+            --  file, which would have only a part of the graph. A consecutive
+            --  build with gnatmake/gprbuild would say this unit is up to date
+            --  and we would never get the complete graph in the object.
+
+            if not Open_Callgraph_Info_File then
+               Error_Msg_N
+                 ("could not create the call-graph info file", GNAT_Root);
+               Code_Generation := None;
+            else
+               Generate_CG_Output;
+
+               declare
+                  Success     : Boolean;
+                  Descriptors : constant String :=
+                    Take_Callgraph_Info_Text (Success);
+
+               begin
+                  --  An empty text is normal, which means that the unit has no
+                  --  descriptors. Only a failure to read the file is an
+                  --  error, and it has to be one, because otherwise we would
+                  --  write an object whose call graph is missing the
+                  --  descriptors.
+
+                  if not Success then
+                     Error_Msg_N
+                       ("could not read the call-graph info file", GNAT_Root);
+                     Code_Generation := None;
+                  else
+                     Append_Section_Data
+                       (Module, ".gnat.callgraph.dispatch", Descriptors);
+                  end if;
+               end;
+            end if;
+
+            if Edges /= "" then
+               Append_Section_Data
+                 (Module, ".gnat.callgraph.indirect", Edges);
+            end if;
+         end;
       end if;
 
       --  Output the translation
@@ -990,6 +1270,7 @@ package body GNATLLVM.Codegen is
 
          when Write_Assembly => Assembly : declare
             S : constant String := Output_File_Name (".s");
+            Deleted : Boolean;
 
          begin
             if Target_Machine_Emit_To_File
@@ -998,10 +1279,23 @@ package body GNATLLVM.Codegen is
                Error_Msg_N ("could not write `" & S & "`: " &
                               Get_LLVM_Error_Msg (Err_Msg), GNAT_Root);
             end if;
+
+            --  LLVM can finish emitting a file after reporting an asm error.
+            --  Such a file must not be used by a subsequent build.
+
+            if Serious_Errors_Detected /= 0 and then Ada.Directories.Exists (S)
+            then
+               Delete_File (S, Deleted);
+               if not Deleted then
+                  Error_Msg_N ("could not delete `" & S & "`", GNAT_Root);
+               end if;
+            end if;
          end Assembly;
 
          when Write_Object => Object : declare
-            S : constant String := Output_File_Name (".o");
+            S : constant String :=
+              Output_File_Name (Get_Target_Object_Suffix.all);
+            Deleted : Boolean;
 
          begin
             if Target_Machine_Emit_To_File (Target_Machine, Module, S,
@@ -1009,6 +1303,17 @@ package body GNATLLVM.Codegen is
             then
                Error_Msg_N ("could not write `" & S & "`: " &
                               Get_LLVM_Error_Msg (Err_Msg), GNAT_Root);
+            end if;
+
+            --  LLVM can finish emitting a file after reporting an asm error.
+            --  Such a file must not be used by a subsequent build.
+
+            if Serious_Errors_Detected /= 0 and then Ada.Directories.Exists (S)
+            then
+               Delete_File (S, Deleted);
+               if not Deleted then
+                  Error_Msg_N ("could not delete `" & S & "`", GNAT_Root);
+               end if;
             end if;
          end Object;
 
@@ -1050,12 +1355,19 @@ package body GNATLLVM.Codegen is
       --  Return True if Switch starts with S
 
    begin
+      --  For now we allow the -f/-m/-W/-w, -nostdlib and -pipe switches,
+      --  even though they will have no effect, though some are handled in
+      --  Scan_Command_Line above. This permits compatibility with
+      --  existing scripts.
+
       if not Is_Switch (Switch) then
          return False;
       elsif Switch = "--dump-ir"
         or else Switch = "--dump-bc"
         or else Switch = "--write-bc"
         or else Switch = "--dump-targets"
+        or else Switch = "-nostdlib"
+        or else Switch = "-pipe"
         or else Switch = "-S"
         or else Switch = "-g"
         or else (Starts_With ("-g") and then not Starts_With ("-gnat"))
@@ -1064,17 +1376,26 @@ package body GNATLLVM.Codegen is
         or else Starts_With ("-llvm-")
         or else Starts_With ("-emit-")
         or else C_Is_Switch (Switch)
+        or else Switch (First + 1) in 'f' | 'm' | 'W' | 'w'
       then
          return True;
       end if;
 
-      --  For now we allow the -f/-m/-W/-w, -nostdlib and -pipe switches,
-      --  even though they will have no effect, though some are handled in
-      --  Scan_Command_Line above. This permits compatibility with
-      --  existing scripts.
+      --  We process command-line switches during elaboration, so our own
+      --  processing has already happened at this point. If the command line
+      --  contained switches that we're supposed to pass through to LLVM, we
+      --  flag them as back-end switches here. Iterating over the table is
+      --  inefficient, but we don't expect a large number of LLVM switches, and
+      --  this check is performed as a last resort before we cause GNAT to
+      --  error out due to an invalid switch.
 
-      return Switch (First + 1) in 'f' | 'm' | 'W' | 'w'
-        or else Switch = "-nostdlib" or else Switch = "-pipe";
+      --  ??? There's a risk of incorrectly classifying a switch as a back-end
+      --  switch if it *also* appears as an LLVM switch. For example, "-mllvm
+      --  -bar -bar" would pass "-bar" through to LLVM but also set "-bar" for
+      --  us; we would incorrectly tell GNAT that it's a valid back-end switch.
+
+      return (for some J in 1 .. Switches.Last =>
+                Switch = Switches.Table (J).all);
    end Is_Back_End_Switch;
 
    ----------------------
@@ -1083,31 +1404,37 @@ package body GNATLLVM.Codegen is
 
    function Output_File_Name (Extension : String) return String is
    begin
-      if not Output_File_Name_Present then
-         return
-           Ada.Directories.Base_Name
-             (Get_Name_String (Name_Id (Unit_File_Name (Main_Unit))))
-           & Extension;
 
-      --  The Output file name was specified in the -o argument
+      --  If the Output file name was specified in the -o argument, assume that
+      --  the user wants us to use it verbatim.
 
-      else
-         --  Locate the last dot to remove the extension of native platforms
-         --  (for example, file.o).
-
-         declare
-            S : constant String := Get_Output_Object_File_Name;
-         begin
-            for J in reverse S'Range loop
-               if S (J) = '.' then
-                  return S (S'First .. J - 1) & Extension;
-               end if;
-            end loop;
-
-            return S & Extension;
-         end;
+      if Output_File_Name_Present then
+         return Get_Output_Object_File_Name;
       end if;
+
+      --  Otherwise, replace the source file's extension
+
+      return
+        Ada.Directories.Base_Name
+          (Get_Name_String (Name_Id (Unit_File_Name (Main_Unit))))
+        & Extension;
    end Output_File_Name;
+
+   ----------------------------
+   -- Emit_Empty_Object_File --
+   ----------------------------
+
+   procedure Emit_Empty_Object_File (Name : String) is
+      Err_Msg : aliased Ptr_Err_Msg_Type;
+   begin
+      if Target_Machine_Emit_To_File (Target_Machine,
+                                      Module_Create_With_Name ("Empty"),
+                                      Name, Object_File, Err_Msg'Address)
+      then
+         Early_Error ("could not write " & Name & ": " &
+                      Get_LLVM_Error_Msg (Err_Msg));
+      end if;
+   end Emit_Empty_Object_File;
 
 begin
    Initialize_GNAT_LLVM;

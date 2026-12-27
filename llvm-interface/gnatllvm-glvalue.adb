@@ -67,8 +67,7 @@ package body GNATLLVM.GLValue is
       Aliases_All : Boolean           := False;
       SM_Object   : Opt_E_Variable_Id := Empty;
       TBAA_Type   : Metadata_T        := No_Metadata_T;
-      TBAA_Offset : ULL               := 0;
-      Unknown_MD  : MD_Type           := No_MD_Type) return GL_Value
+      TBAA_Offset : ULL               := 0) return GL_Value
    is
    begin
       --  If known, tell CCG what MD_Type we used to create V
@@ -89,8 +88,7 @@ package body GNATLLVM.GLValue is
       end if;
 
       return (V, GT, MD, R, Alignment, Is_Pristine, Is_Volatile, Is_Atomic,
-              Overflowed, Aliases_All, SM_Object, TBAA_Type, TBAA_Offset,
-              Unknown_MD);
+              Overflowed, Aliases_All, SM_Object, TBAA_Type, TBAA_Offset);
    end G;
 
    -----------------------
@@ -205,6 +203,44 @@ package body GNATLLVM.GLValue is
       end case;
    end GL_Value_Is_Valid_Int;
 
+   --------------
+   -- G_Is_Ref --
+   --------------
+
+   function G_Is_Ref (V : GL_Value; GT : GL_Type) return GL_Value is
+      R : constant GL_Relationship := Relationship_For_Ref (GT);
+
+   begin
+      return GM_TBAA (V, GT, Type_For_Relationship (GT, R), R, V);
+   end G_Is_Ref;
+
+   -------------
+   -- GM_TBAA --
+   -------------
+
+   function GM_TBAA
+     (V  : GL_Value;
+      GT : GL_Type;
+      MD : MD_Type;
+      R  : GL_Relationship := Data;
+      GV : GL_Value) return GL_Value
+   is
+      Result : GL_Value := G (+V, GT, MD, R,
+                              Alignment   => Alignment   (GV),
+                              Is_Pristine => Is_Pristine (GV),
+                              Is_Volatile => Is_Volatile (GV),
+                              Is_Atomic   => Is_Atomic   (GV),
+                              Overflowed  => Overflowed  (GV),
+                              Aliases_All => Aliases_All (GV),
+                              SM_Object   => SM_Object   (GV),
+                              TBAA_Type   => TBAA_Type   (GV),
+                              TBAA_Offset => TBAA_Offset (GV));
+
+   begin
+      Initialize_TBAA_If_Changed (Result, V);
+      return Result;
+   end GM_TBAA;
+
    ---------------
    -- Operators --
    ---------------
@@ -292,12 +328,6 @@ package body GNATLLVM.GLValue is
       elsif R = Data and then Is_Access_Type (V) then
          Align := Get_Type_Alignment (Default_GL_Type
                                         (Full_Designated_GL_Type (V)));
-
-      --  If it's Data representing an address on a tagged-pointer target,
-      --  we know that it has pointer alignment.
-
-      elsif R = Data and then Tagged_Pointers and then Is_Address (V) then
-         Align := Get_Type_Alignment (Address_GL_Type);
       end if;
 
       --  Now set the alignment to the maximum of any alignment we may
@@ -444,15 +474,6 @@ package body GNATLLVM.GLValue is
       V.Aliases_All := V.Aliases_All or else AA;
    end Set_Aliases_All;
 
-   --------------------
-   -- Set_Unknown_MD --
-   --------------------
-
-   procedure Set_Unknown_MD  (V : in out GL_Value; MD : MD_Type) is
-   begin
-      V.Unknown_MD := MD;
-   end Set_Unknown_MD;
-
    -------------------
    -- Set_TBAA_Type --
    -------------------
@@ -587,7 +608,7 @@ package body GNATLLVM.GLValue is
    ----------------------
 
    function Is_Loadable_Type (V : GL_Value) return Boolean is
-     (Is_Data (V) or else Is_Loadable_Type (Related_Type (V)));
+     (Is_Loadable_Type (Related_Type (V)));
 
    ---------------------
    -- Element_Type_Of --
@@ -595,17 +616,13 @@ package body GNATLLVM.GLValue is
 
    function Element_Type_Of (V : GL_Value) return MD_Type is
    begin
-      --  For a double reference, we get the designated type of the type of
-      --  the value.
+      --  For a double reference and relationship to Unknown, we get the
+      --  designated type of the type of the value.
 
-      if Is_Double_Reference (V) then
+      if Is_Double_Reference (V)
+        or else Relationship (V) = Reference_To_Unknown
+      then
          return Designated_Type (Type_Of (V));
-
-      --  If this is a reference to Unknown, we're supposed to have set the
-      --  type to use.
-
-      elsif Relationship (V) = Reference_To_Unknown then
-         return Unknown_MD (V);
 
       --  If this is a thin pointer, it points to data
       elsif Relationship (V) = Thin_Pointer then
@@ -768,7 +785,9 @@ package body GNATLLVM.GLValue is
    ---------------------------
 
    function Type_For_Relationship
-     (GT : GL_Type; R : GL_Relationship) return MD_Type
+     (GT         : GL_Type;
+      R          : GL_Relationship;
+      Unknown_MD : MD_Type := No_MD_Type) return MD_Type
    is
       MD : constant MD_Type :=
         (if Present (GT) then Type_Of (GT) else No_MD_Type);
@@ -778,7 +797,8 @@ package body GNATLLVM.GLValue is
       --  that relationship and make a pointer to it.
 
       if Deref (R) /= Invalid then
-         return Pointer_Type (Type_For_Relationship (GT, Deref (R)));
+         return Pointer_Type (Type_For_Relationship (GT, Deref (R),
+                                                     Unknown_MD));
       end if;
 
       --  Handle all other relationships here
@@ -815,9 +835,11 @@ package body GNATLLVM.GLValue is
          when Fat_Reference_To_Subprogram =>
             return Create_Subprogram_Access_Type;
 
+         when Unknown =>
+            return Unknown_MD;
+
          when others =>
-            pragma Assert (Standard.False);
-            return Void_Ptr_MD;
+            return No_MD_Type;
       end case;
    end Type_For_Relationship;
 
@@ -923,7 +945,7 @@ package body GNATLLVM.GLValue is
       --  pointer.
 
       elsif Is_Double_Reference (Our_R) and then Is_Double_Reference (R) then
-         return Ptr_To_Relationship (V, GT, R);
+         return G_Is_Relationship (V, GT, R);
 
       --  If we just need to make this into a reference, we can store it
       --  into memory since we only have those relationships if this is a
@@ -1066,9 +1088,9 @@ package body GNATLLVM.GLValue is
 
             elsif Our_R = Thin_Pointer then
                Result :=
-                 Address_Sub
-                   (Ptr_To_Address_Type (V),
-                    To_Bytes (Get_Bound_Size (GT)));
+                 Ptr_To_Address_Type (V) -
+                 Convert (Get_Bound_Size_In_Bytes (GT), Address_GL_Type);
+
                return Int_To_Relationship (Result, GT, R);
             elsif Our_R = Reference_To_Thin_Pointer then
                return Get (Get (V, Thin_Pointer), R);
@@ -1086,7 +1108,7 @@ package body GNATLLVM.GLValue is
             --  the language allows such a reference.
 
             if Our_R = Fat_Pointer then
-               return Ptr_To_Relationship
+               return G_Is_Relationship
                  (Extract_Value_To_Relationship
                     (GT, V, 1, Reference_To_Bounds),
                   GT, R);
@@ -1095,9 +1117,9 @@ package body GNATLLVM.GLValue is
 
             elsif Our_R = Thin_Pointer then
                Result :=
-                 Address_Sub
-                   (Ptr_To_Address_Type (V),
-                    To_Bytes (Get_Bound_Size (GT)));
+                 Ptr_To_Address_Type (V) -
+                 Convert (Get_Bound_Size_In_Bytes (GT), Address_GL_Type);
+
                return Int_To_Relationship (Result, GT, R);
             elsif Our_R = Reference_To_Thin_Pointer then
                return Get (Get (V, Thin_Pointer), R);
@@ -1114,7 +1136,7 @@ package body GNATLLVM.GLValue is
             --  converting it. For fat pointer, we can extract it.
 
             if Our_R in Thin_Pointer | Trampoline then
-               return Ptr_To_Relationship (V, GT, R);
+               return G_Is_Relationship (V, GT, R);
             elsif Our_R = Reference_To_Thin_Pointer then
                return Get (Get (V, Thin_Pointer), R);
             elsif Our_R = Fat_Pointer then
@@ -1123,7 +1145,7 @@ package body GNATLLVM.GLValue is
                                   GT);
             elsif Our_R = Fat_Reference_To_Subprogram then
                return
-                 Ptr_To_Relationship (Extract_Value_To_Ref (GT, V, 0), GT, R);
+                 G_Is_Relationship (Extract_Value_To_Ref (GT, V, 0), GT, R);
 
             --  If we have a reference to both bounds and data, we can
             --  compute where the data starts. If we have the actual
@@ -1286,7 +1308,7 @@ package body GNATLLVM.GLValue is
       E     : Entity_Id := Empty;
       Align : Nat       := 0) return Nat
    is
-      GT_Align  : constant Nat := Get_Type_Alignment (Default_GL_Type (GT));
+      GT_Align  : constant Nat := Get_Type_Alignment (GT);
       E_Align   : constant Nat :=
         (if   Present (E) and then Known_Alignment (E)
          then To_Bits (+Alignment (E)) else BPU);
@@ -1415,18 +1437,20 @@ package body GNATLLVM.GLValue is
    function Const_Int (GT : GL_Type; N : Uint) return GL_Value is
       Result  : GL_Value          :=
         G (Const_Int (+Type_Of (GT), N), GT, Type_Of (GT));
-      Bitsize : constant Integer  := Integer (Get_Scalar_Bit_Size (Result));
+      Bitsize : constant Integer  := Integer (Get_Scalar_Size (Result));
 
    begin
       --  Set the alignment from the value
 
       Set_Alignment (Result, Uint_Align_Bytes (N));
 
-      --  We're OK if this is a modular type or if the value matches.
+      --  We're OK if this is a modular type for which we're not checking
+      --  overflow or if the value matches.
       --  ??? If this is wider than ULL, we can't check if the value matches,
       --  so assume that no overflow is possible.
 
-      if Is_Modular_Integer_Type (GT) or else Bitsize >= ULL'Size
+      if (Is_Modular_Integer_Type (GT) and then not GT_Check_Overflow (GT))
+        or else Bitsize >= ULL'Size
         or else UI_From_LLI (+Result) = N
       then
          return Result;
@@ -1463,6 +1487,34 @@ package body GNATLLVM.GLValue is
      (G (Const_Int (+Type_Of (GT), N, Sign_Extend => Sign_Extend), GT,
          Type_Of (GT), Alignment => ULL_Align_Bytes (N)));
 
+   ----------------------
+   -- UI_From_GL_Value --
+   ----------------------
+
+   function UI_From_GL_Value (V : GL_Value) return Uint is
+      Unsigned : constant Boolean := Is_Unsigned_Type (V);
+
+   begin
+      --  If the value fits in 64 bits with the appropriate sign, we can
+      --  get it directly. Otherwise, reconstruct it from the words of the
+      --  underlying arbitrary-precision integer.
+
+      if not Unsigned and then Fits_In_LLI (V) then
+         return UI_From_LLI (Get_Const_Int_Value (V));
+      elsif Unsigned and then Fits_In_ULL (V) then
+         return UI_From_ULL (Get_Const_Int_Value_ULL (V));
+      else
+         declare
+            Width : constant Nat := Int_Bits (Type_Of (V));
+            Words : aliased Word_Array (1 .. (Width + 63) / 64);
+
+         begin
+            Get_Const_Int_Words (+V, Words (Words'First)'Access);
+            return UI_From_Words (Words, Width, Is_Signed => not Unsigned);
+         end;
+      end if;
+   end UI_From_GL_Value;
+
    ----------------
    -- Const_Real --
    ----------------
@@ -1479,16 +1531,18 @@ package body GNATLLVM.GLValue is
    function Const_Array
      (Elmts : GL_Value_Array; GT : GL_Type; Dims_Left : Nat) return GL_Value
    is
-      Values : aliased Access_Value_Array := new Value_Array (Elmts'Range);
-      V      : GL_Value;
-      MD     : MD_Type;
+      Values   : aliased Access_Value_Array := new Value_Array (Elmts'Range);
+      Num_Elts : constant Nat := Elmts'Length;
+      V        : GL_Value;
+      MD       : MD_Type;
+      Array_MD : MD_Type;
       procedure Free is new Ada.Unchecked_Deallocation (Value_Array,
                                                         Access_Value_Array);
    begin
       --  If some elements have been specified, we know the element type:
       --  it's the type of those elements.
 
-      if Elmts'Length /= 0 then
+      if Num_Elts /= 0 then
          MD := Type_Of (Elmts (Elmts'First));
 
       --  Otherwise, we start with the array type and remove a number of
@@ -1502,18 +1556,37 @@ package body GNATLLVM.GLValue is
          end loop;
       end if;
 
+      --  If the array has volatile components, reflect that in our MD_Type.
+      --  That's somewhat peculiar since constants aren't themselves
+      --  volatile, but we want to have consistent types.
+
+      if Has_Volatile_Components (GT) or else Has_Atomic_Components (GT) then
+         Make_Volatile (MD);
+      end if;
+
       --  Now copy in the types.
 
       for J in Elmts'Range loop
          Values (J) := +Elmts (J);
       end loop;
 
+      --  Now make the constant array. If the resulting type is volatile
+      --  or atomic, show that the MD_Type is too.
+
+      Array_MD := Array_Type (MD, Num_Elts);
+
+      if Number_Dimensions (GT) = Dims_Left
+        and then (Is_Volatile (GT) or else Is_Atomic (GT))
+      then
+         Make_Volatile (Array_MD);
+      end if;
+
       --  We have a kludge here in the case of making a string literal
       --  that's not in the source (e.g., for a filename) or when we're
       --  handling inner dimensions of a multi-dimensional array.
 
-      V := G (Const_Array (+MD, Values.all'Address, Values.all'Length),
-              GT, Array_Type (MD, Values.all'Length),
+      V := G (Const_Array (+MD, Values.all'Address, unsigned (Num_Elts)),
+              GT, Array_MD,
               (if   Number_Dimensions (GT) /= Dims_Left
                     or else GT = Any_Array_GL_Type
                then Unknown else Data));
@@ -1621,12 +1694,26 @@ package body GNATLLVM.GLValue is
    function Get_Type_Size (V : GL_Value) return ULL is
      (Get_Type_Size (Type_Of (V)));
 
-   -------------------------
-   -- Get_Scalar_Bit_Size --
-   -------------------------
+   ----------------------------
+   -- Get_Type_Size_In_Bytes --
+   ----------------------------
 
-   function Get_Scalar_Bit_Size (V : GL_Value) return ULL is
-     (Get_Scalar_Bit_Size (Type_Of (V)));
+   function Get_Type_Size_In_Bytes (V : GL_Value) return GL_Value is
+     (Get_Type_Size_In_Bytes (Related_Type (V), V));
+
+   ----------------------------
+   -- Get_Type_Size_In_Bytes --
+   ----------------------------
+
+   function Get_Type_Size_In_Bytes (V : GL_Value) return ULL is
+     (Get_Type_Size_In_Bytes (Type_Of (V)));
+
+   ---------------------
+   -- Get_Scalar_Size --
+   ---------------------
+
+   function Get_Scalar_Size (V : GL_Value) return Nat is
+     (Get_Scalar_Size (Type_Of (V)));
 
    ------------------------
    -- Get_Type_Alignment --
@@ -1637,6 +1724,15 @@ package body GNATLLVM.GLValue is
    is
      (Get_Type_Alignment (Related_Type (V), Use_Specified => Use_Specified));
 
+   ---------------------------------
+   -- Get_Type_Alignment_In_Bytes --
+   ---------------------------------
+
+   function Get_Type_Alignment_In_Bytes
+     (V : GL_Value; Use_Specified : Boolean := True) return Nat
+   is
+     (To_Bytes (Get_Type_Alignment (V, Use_Specified)));
+
    ------------------------
    -- Get_Type_Alignment --
    ------------------------
@@ -1644,8 +1740,24 @@ package body GNATLLVM.GLValue is
    function Get_Type_Alignment
      (GT : GL_Type; Use_Specified : Boolean := True) return GL_Value
    is
-     (Size_Const_Int (ULL (Nat'(Get_Type_Alignment
-                                  (GT, Use_Specified => Use_Specified)))));
+     (Bitsize_Const_Int (ULL (Nat'(Get_Type_Alignment
+                                     (GT, Use_Specified => Use_Specified)))));
+
+   ---------------------------------
+   -- Get_Type_Alignment_In_Bytes --
+   ---------------------------------
+
+   function Get_Type_Alignment_In_Bytes
+     (GT : GL_Type; Use_Specified : Boolean := True) return GL_Value
+   is
+     (To_Bytes (Get_Type_Alignment (GT, Use_Specified)));
+
+   -----------------------
+   -- GT_Check_Overflow --
+   -----------------------
+
+   function GT_Check_Overflow (V : GL_Value) return Boolean is
+     (GT_Check_Overflow (Related_Type (V)));
 
    ----------------
    -- Add_Global --
@@ -1738,7 +1850,7 @@ package body GNATLLVM.GLValue is
 
       if Type_Is_Sized (T) then
          Add_Dereferenceable_Attribute (+V, unsigned (Idx),
-                                        To_Bytes (Get_Type_Size (T)));
+                                        Get_Type_Size_In_Bytes (T));
       else
          Add_Non_Null_Attribute (+V, unsigned (Idx));
       end if;
@@ -1758,7 +1870,7 @@ package body GNATLLVM.GLValue is
       --  know the size.
 
       if Type_Is_Sized (T) then
-         Add_Dereferenceable_Attribute (+V, To_Bytes (Get_Type_Size (T)));
+         Add_Dereferenceable_Attribute (+V, Get_Type_Size_In_Bytes (T));
       else
          Add_Non_Null_Attribute (+V);
       end if;
@@ -1776,7 +1888,7 @@ package body GNATLLVM.GLValue is
    begin
       if Type_Is_Sized (T) then
          Add_Dereferenceable_Or_Null_Attribute (+V, unsigned (Idx),
-                                                To_Bytes (Get_Type_Size (T)));
+                                                Get_Type_Size_In_Bytes (T));
       end if;
    end Add_Dereferenceable_Or_Null_Attribute;
 
@@ -1791,7 +1903,7 @@ package body GNATLLVM.GLValue is
    begin
       if Type_Is_Sized (T) then
          Add_Dereferenceable_Or_Null_Attribute
-           (+V, To_Bytes (Get_Type_Size (T)));
+           (+V, Get_Type_Size_In_Bytes (T));
       end if;
    end Add_Dereferenceable_Or_Null_Attribute;
 
@@ -1910,15 +2022,6 @@ package body GNATLLVM.GLValue is
       Add_Readonly_Attribute (+V, unsigned (Idx));
    end Add_Readonly_Attribute;
 
-   ----------------------------
-   -- Add_Readonly_Attribute --
-   ----------------------------
-
-   procedure Add_Readonly_Attribute (V : GL_Value) is
-   begin
-      Add_Readonly_Attribute (+V);
-   end Add_Readonly_Attribute;
-
    -----------------------------
    -- Add_Writeonly_Attribute --
    -----------------------------
@@ -1927,6 +2030,15 @@ package body GNATLLVM.GLValue is
    begin
       Add_Writeonly_Attribute (+V, unsigned (Idx));
    end Add_Writeonly_Attribute;
+
+   -------------------------------------
+   -- Add_Optimize_For_Size_Attribute --
+   -------------------------------------
+
+   procedure Add_Optimize_For_Size_Attribute (V : GL_Value) is
+   begin
+      Add_Optimize_For_Size_Attribute (+V);
+   end Add_Optimize_For_Size_Attribute;
 
    -----------------------------------
    -- Add_Opt_For_Fuzzing_Attribute --
@@ -1946,6 +2058,15 @@ package body GNATLLVM.GLValue is
       Add_Sanitize_Address_Attribute (+V);
    end Add_Sanitize_Address_Attribute;
 
+   ---------------------------------------
+   -- Add_Sanitize_HW_Address_Attribute --
+   ---------------------------------------
+
+   procedure Add_Sanitize_HW_Address_Attribute (V : GL_Value) is
+   begin
+      Add_Sanitize_HW_Address_Attribute (+V);
+   end Add_Sanitize_HW_Address_Attribute;
+
    ------------------------------------
    -- Add_No_Implicit_Float_Attribute --
    ------------------------------------
@@ -1954,6 +2075,24 @@ package body GNATLLVM.GLValue is
    begin
       Add_No_Implicit_Float_Attribute (+V);
    end Add_No_Implicit_Float_Attribute;
+
+   -----------------------------------------
+   -- Add_Hardware_Shadow_Stack_Attribute --
+   -----------------------------------------
+
+   procedure Add_Hardware_Shadow_Stack_Attribute (V : GL_Value) is
+   begin
+      Add_Hardware_Shadow_Stack_Attribute (+V);
+   end Add_Hardware_Shadow_Stack_Attribute;
+
+   -------------------------------
+   -- Add_No_Red_Zone_Attribute --
+   -------------------------------
+
+   procedure Add_No_Red_Zone_Attribute (V : GL_Value) is
+   begin
+      Add_No_Red_Zone_Attribute (+V);
+   end Add_No_Red_Zone_Attribute;
 
    -------------------
    -- Set_DSO_Local --
@@ -2017,15 +2156,6 @@ package body GNATLLVM.GLValue is
    begin
       Set_Function_Call_Conv (+V, GNAT_To_LLVM_Convention (CC));
    end Set_Function_Call_Conv;
-
-   --------------------------
-   -- Set_Absolute_Address --
-   --------------------------
-
-   procedure Set_Absolute_Address (V : GL_Value; Addr : GL_Value) is
-   begin
-      Set_Absolute_Address (+V, +Addr);
-   end Set_Absolute_Address;
 
    -------------------------
    -- Set_Global_Constant --
@@ -2105,7 +2235,7 @@ package body GNATLLVM.GLValue is
       --  that it might cross the boundary where the high-bit changes.
       --  A modular type is defined to wrap. Biased type are unsigned.
 
-      if No (Is_A_Instruction (Inst)) or else Is_Modular_Integer_Type (V) then
+      if No (Is_A_Instruction (Inst)) or else not GT_Check_Overflow (V) then
          null;
       elsif Is_Access_Type (V) or else Is_Unsigned_Type (V) then
          Set_NUW (Inst);
@@ -2301,15 +2431,6 @@ package body GNATLLVM.GLValue is
       C_Set_Entity (+V, E, Reference => Is_Reference (V));
    end C_Set_Entity;
 
-   --------------------
-   -- C_Set_Function --
-   --------------------
-
-   procedure C_Set_Function (UID : Unique_Id; V : GL_Value) is
-   begin
-      C_Set_Function (UID, +V);
-   end C_Set_Function;
-
    ---------------------
    -- C_Set_Elab_Proc --
    ---------------------
@@ -2394,11 +2515,6 @@ package body GNATLLVM.GLValue is
          Write_Str ("TBAA_Offset=");
          Write_Int (Int (V.TBAA_Offset));
          Write_Str (" ");
-      end if;
-
-      if Present (V.Unknown_MD) then
-         Write_Str ("Unknown_MD=");
-         Dump_MD_Type (V.Unknown_MD);
       end if;
 
       Write_Str (GL_Relationship'Image (V.Relationship) & "(");

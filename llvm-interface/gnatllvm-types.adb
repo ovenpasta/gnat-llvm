@@ -23,24 +23,23 @@ with Restrict; use Restrict;
 with Snames;   use Snames;
 with Table;    use Table;
 
-with GNATLLVM.Aliasing;     use GNATLLVM.Aliasing;
-with GNATLLVM.Arrays;       use GNATLLVM.Arrays;
-with GNATLLVM.Blocks;       use GNATLLVM.Blocks;
-with GNATLLVM.Builtins;     use GNATLLVM.Builtins;
-with GNATLLVM.Codegen;      use GNATLLVM.Codegen;
-with GNATLLVM.Compile;      use GNATLLVM.Compile;
-with GNATLLVM.Conversions;  use GNATLLVM.Conversions;
-with GNATLLVM.Environment;  use GNATLLVM.Environment;
-with GNATLLVM.Exprs;        use GNATLLVM.Exprs;
-with GNATLLVM.GLType;       use GNATLLVM.GLType;
-with GNATLLVM.Records;      use GNATLLVM.Records;
-with GNATLLVM.Subprograms;  use GNATLLVM.Subprograms;
-with GNATLLVM.Types.Create; use GNATLLVM.Types.Create;
-with GNATLLVM.Utils;        use GNATLLVM.Utils;
-with GNATLLVM.Variables;    use GNATLLVM.Variables;
-with GNATLLVM.Wrapper;      use GNATLLVM.Wrapper;
-
-with CCG; use CCG;
+with GNATLLVM.Aliasing;          use GNATLLVM.Aliasing;
+with GNATLLVM.Arrays;            use GNATLLVM.Arrays;
+with GNATLLVM.Blocks;            use GNATLLVM.Blocks;
+with GNATLLVM.Builtins;          use GNATLLVM.Builtins;
+with GNATLLVM.Codegen;           use GNATLLVM.Codegen;
+with GNATLLVM.Compile;           use GNATLLVM.Compile;
+with GNATLLVM.Conversions;       use GNATLLVM.Conversions;
+with GNATLLVM.Environment;       use GNATLLVM.Environment;
+with GNATLLVM.Exprs;             use GNATLLVM.Exprs;
+with GNATLLVM.GLType;            use GNATLLVM.GLType;
+with GNATLLVM.Records;           use GNATLLVM.Records;
+with GNATLLVM.Records.Field_Ref; use GNATLLVM.Records.Field_Ref;
+with GNATLLVM.Subprograms;       use GNATLLVM.Subprograms;
+with GNATLLVM.Types.Create;      use GNATLLVM.Types.Create;
+with GNATLLVM.Utils;             use GNATLLVM.Utils;
+with GNATLLVM.Variables;        use GNATLLVM.Variables;
+with GNATLLVM.Wrapper;           use GNATLLVM.Wrapper;
 
 package body GNATLLVM.Types is
 
@@ -73,19 +72,16 @@ package body GNATLLVM.Types is
       Table_Increment      => 2,
       Table_Name           => "LValue_Stack");
 
-   Var_Idx_For_BA : Int := 1;
-   --  Index of variable used for Dynamic_Val in back-annotation.
-
-   function Get_Alloc_Size
+   function Get_Alloc_Size_In_Bytes
      (GT          : GL_Type;
       Alloc_GT    : GL_Type;
       V           : GL_Value;
       Max_Size    : Boolean := False;
       For_Dealloc : Boolean := False) return GL_Value
      with Pre  => Present (GT) and then Present (Alloc_GT),
-          Post => Present (Get_Alloc_Size'Result);
-   --  Like Get_Type_Size, but used for the size to be allocated, so we
-   --  include the size of the bounds in some array cases.
+          Post => Present (Get_Alloc_Size_In_Bytes'Result);
+   --  Like Get_Type_Size_In_Bytes, but used for the size to be allocated,
+   --  so we include the size of the bounds in some array cases.
 
    function Get_Alloc_Alignment
      (GT       : GL_Type;
@@ -124,9 +120,9 @@ package body GNATLLVM.Types is
    --  Alloc_GT, but an exception is if it's constrained and GT isn't
    --  unless this is a tagged type.
 
-   function GL_Value_To_Node_Ref_Or_Val (V : GL_Value) return Node_Ref_Or_Val
-     with Pre  => Is_A_Constant_Int (V),
-          Post => Present (GL_Value_To_Node_Ref_Or_Val'Result);
+   function UI_Value_To_Node_Ref_Or_Val (V : Uint) return Node_Ref_Or_Val
+     with Pre  => Present (V),
+          Post => Present (UI_Value_To_Node_Ref_Or_Val'Result);
    --  Make a Node_Ref_Or_Val from V. Normally this is just the integer
    --  value of V, but if it's negative, we need to build a negation node.
 
@@ -150,7 +146,7 @@ package body GNATLLVM.Types is
 
    generic
       type Result is private;
-      Empty_Result : Result;
+      No_Result : Result;
       with function From_Const (V : GL_Value) return Result;
       with function Get_Record_Type_Size
         (TE         : Type_Kind_Id;
@@ -165,6 +161,9 @@ package body GNATLLVM.Types is
         (TE         : Type_Kind_Id;
          V          : GL_Value;
          Max_Size   : Boolean := False) return Result;
+      with function Get_Type_Size (MD : MD_Type) return GL_Value;
+      with function Get_Bound_Size (GT : GL_Type) return GL_Value;
+      with function From_Bits (V : GL_Value) return GL_Value;
       with function  "-" (V1, V2 : Result) return Result;
    package Size is
       function Get_Type_Size
@@ -189,6 +188,15 @@ package body GNATLLVM.Types is
      with Pre => Is_Constant (V), Post => Present (From_Const'Result);
    --  V is a constant. If it's a constant integer, return that value.
    --  Otherwise, don't treat it as a constant.
+
+   -------------------
+   -- To_Size_Bytes --
+   -------------------
+
+   function To_Size_Bytes (V : GL_Value) return GL_Value is
+     (Set_Alignment (Convert_GT (To_Bytes (V), Size_GL_Type),
+                     Alignment (V) / BPU))
+     with Pre => Type_Of (V) = Bitsize_MD;
 
    -------------
    -- Convert --
@@ -217,18 +225,16 @@ package body GNATLLVM.Types is
       Is_Unchecked   : Boolean := False;
       No_Truncation  : Boolean := False) return BA_Data
    is
-     (if   Is_Const (V)
-      then (False, Convert (V.C_Value, GT, Float_Truncate, Is_Unchecked,
-                            No_Truncation),
-            No_Uint)
-      else V);
+     ((V.Is_None, GT, V.C_Value, V.T_Value));
 
    ----------------
    -- From_Const --
    ----------------
 
    function From_Const (V : GL_Value) return BA_Data is
-     (if   Is_A_Constant_Int (V) then (False, V, No_Uint) else No_BA)
+     (if   Is_A_Constant_Int (V)
+      then (False, Related_Type (V), UI_From_GL_Value (V), No_Uint)
+      else No_BA)
      with Pre => Is_Constant (V);
    --  Likewise, for back-annotation
 
@@ -299,7 +305,7 @@ package body GNATLLVM.Types is
       --  Otherwise, use the slow approach.
 
       if UI_Is_In_Int_Range (U) and then U >= 0 then
-         return ULL_Align (ULL (+U));
+         return ULL_Align (+U);
       else
          return Align : Nat := Max_Valid_Align do
             while U mod Align /= 0 loop
@@ -333,11 +339,9 @@ package body GNATLLVM.Types is
    function Build_Struct_Type
      (Types       : Type_Array;
       Packed      : Boolean       := False;
-      Name        : Name_Id       := No_Name;
-      Field_Names : Name_Id_Array := (1 .. 0 => <>)) return Type_T
+      Name        : Name_Id       := No_Name) return Type_T
    is
       T   : Type_T;
-      UID : Unique_Id;
 
    begin
       if No (Name) then
@@ -346,17 +350,6 @@ package body GNATLLVM.Types is
       else
          T := Struct_Create_Named (Name);
          Struct_Set_Body (T, Types, Packed);
-
-         if Field_Names'Length > 0 then
-            UID := New_Unique_Id;
-            for J in Field_Names'Range loop
-               C_Set_Field_Info (UID, J - Field_Names'First, Field_Names (J),
-                                 Is_Padding => No (Field_Names (J)));
-            end loop;
-
-            C_Set_Struct (UID, T);
-         end if;
-
          return T;
       end if;
    end Build_Struct_Type;
@@ -525,6 +518,33 @@ package body GNATLLVM.Types is
       return Create_Type (TE);
    end Type_Of;
 
+   ---------------
+   -- Elaborate --
+   ---------------
+
+   procedure Elaborate (TE : Void_Or_Type_Kind_Id) is
+   begin
+      Discard (Type_Of (TE));
+   end Elaborate;
+
+   ---------------------
+   -- Elaborate_Etype --
+   ---------------------
+
+   procedure Elaborate_Etype (N : N_Has_Etype_Id) is
+   begin
+      Discard (Type_Of (Full_Etype (N)));
+   end Elaborate_Etype;
+
+   ---------------------
+   -- Elaborate_Scope --
+   ---------------------
+
+   procedure Elaborate_Scope (F : Record_Field_Kind_Id) is
+   begin
+      Discard (Type_Of (Full_Scope (F)));
+   end Elaborate_Scope;
+
    ----------------------
    -- Move_Into_Memory --
    ----------------------
@@ -550,7 +570,7 @@ package body GNATLLVM.Types is
       Mem_GT   : constant GL_Type          := GT_To_Use (GT, Alloc_GT);
       Memory   : GL_Value                  :=
         (if   Is_Pointer (Temp)
-         then Remove_Padding (Ptr_To_Relationship (Temp, Mem_GT, R))
+         then Remove_Padding (G_Is_Relationship (Temp, Mem_GT, R))
          else Remove_Padding (Int_To_Relationship (Temp, Mem_GT, R)));
       New_V    : GL_Value                 :=
         (if    Present (V) then V
@@ -580,7 +600,7 @@ package body GNATLLVM.Types is
             end if;
 
             New_V  := Get (New_V, Bounds_And_Data);
-            Memory := Ptr_To_Relationship (Memory, New_V, R);
+            Memory := G_Is_Relationship (Memory, Related_Type (New_V), R);
          else
             if not Is_Constrained (GT) or else No (New_V)
               or else New_V = Memory
@@ -651,23 +671,33 @@ package body GNATLLVM.Types is
       --  raising constraint error, so if we did, omit this one.
 
       elsif not Is_Nonnative_Type (A_GT) then
-         if Do_Stack_Check
-           and then Get_Type_Size (Type_Of (A_GT)) > Max_Alloc * UBPU
-         then
-            Emit_Raise_Call (N, SE_Object_Too_Large);
-            Error_Msg_N ("??Storage_Error will be raised at run time!", N);
-            return Get_Undef_Ref (GT);
-         else
-            declare
-               Align_GT : constant GL_Type :=
-                 (if   GT_Alignment (A_GT) >= Align then A_GT
-                  else Make_GT_Alternative (A_GT, E, Align => +Align));
+         declare
+            Size : constant ULL := Get_Type_Size_In_Bytes (Type_Of (A_GT));
 
-            begin
-               return Move_Into_Memory (Alloca (Align_GT, E, Align, Name),
-                                        Value, Expr, GT, A_GT);
-            end;
-         end if;
+         begin
+            --  If we're doing stack checking and the size larger than
+            --  Max_Alloc, this is a Storage_Error. If we're not doing
+            --  stack checking, limit a single allocation to 1/3 of
+            --  the highest value of Size_Type.
+
+            if Size > +Intval (Type_High_Bound (Size_GL_Type)) / 3
+              or else (Do_Stack_Check and then Size > Max_Alloc)
+            then
+               Emit_Raise_Call (N, SE_Object_Too_Large);
+               Error_Msg_N ("??Storage_Error will be raised at run time!", N);
+               return Get_Undef_Ref (GT);
+            else
+               declare
+                  Align_GT : constant GL_Type :=
+                    (if   GT_Alignment (A_GT) >= Align then A_GT
+                     else Make_GT_Alternative (A_GT, E, Align => +Align));
+
+               begin
+                  return Move_Into_Memory (Alloca (Align_GT, E, Align, Name),
+                                           Value, Expr, GT, A_GT);
+               end;
+            end if;
+         end;
       end if;
 
       --  Otherwise, we probably have to do some sort of dynamic allocation. If
@@ -692,8 +722,7 @@ package body GNATLLVM.Types is
          Num_Elts   := Get_Array_Elements (Value, Full_Etype (A_GT));
       else
          Element_GT := SSI_GL_Type;
-         Num_Elts   :=
-           To_Bytes (Get_Alloc_Size (GT, A_GT, Value, Max_Size));
+         Num_Elts   := Get_Alloc_Size_In_Bytes (GT, A_GT, Value, Max_Size);
       end if;
 
       --  If this is an aliased array of nominal constrained type and the
@@ -720,8 +749,8 @@ package body GNATLLVM.Types is
          --  overflow.
 
          if not Is_Dynamic_Size (A_GT, Allow_Overflow => True) then
-            if Overflowed (GL_Value'(Get_Type_Size (A_GT)))
-              or else +Get_Type_Size (A_GT) > Max_Alloc * UBPU
+            if Overflowed (GL_Value'(Get_Type_Size_In_Bytes (A_GT)))
+              or else Get_Type_Size_In_Bytes (A_GT) > Max_Alloc
             then
                Emit_Raise_Call (N, SE_Object_Too_Large);
                Error_Msg_N
@@ -729,10 +758,11 @@ package body GNATLLVM.Types is
                return Get_Undef_Ref (GT);
             end if;
          else
-            Emit_Raise_Call_If (I_Cmp (Int_UGT, Num_Elts,
-                                       U_Div (Size_Const_Int (Max_Alloc),
-                                              Get_Type_Size (Element_GT))),
-                                N, SE_Object_Too_Large);
+            Emit_Raise_Call_If
+              (I_Cmp (Int_UGT, Num_Elts,
+                      U_Div (Size_Const_Int (Max_Alloc / UBPU),
+                             Get_Type_Size_In_Bytes (Element_GT))),
+               N, SE_Object_Too_Large);
 
             --  Nothing detects an overflow of the stack in linear memory of
             --  a WebAssembly program. The check that each function makes is
@@ -760,15 +790,20 @@ package body GNATLLVM.Types is
          end if;
       end if;
 
+      --  Num_Elts may be an unsigned type, but alloca interprets it as
+      --  a signed value. So convert it to a signed type with overflow
+      --  checking. We'll test for overflow below.
+
+      Num_Elts := Convert (Num_Elts,
+                           Make_GT_Alternative
+                             (Signed_GL_Type (Related_Type (Num_Elts)),
+                              Check_Overflow => True));
+
       --  If the number of elements overflowed, raise Storage_Error. But
       --  check for the pathological case of an array of zero-sized elements.
 
-      if Overflowed (Num_Elts) or else Is_Undef (Num_Elts)
-        or else (Is_Unsigned_Type (Num_Elts)
-                 and then Is_A_Constant_Int (Num_Elts)
-                 and then ULL_To_LLI (Get_Const_Int_Value_ULL (Num_Elts)) < 0)
-      then
-         if Get_Type_Size (Element_GT) = 0 then
+      if Overflowed (Num_Elts) or else Is_Undef (Num_Elts) then
+         if Get_Type_Size (Element_GT) = ULL (0) then
             Num_Elts := Size_Const_Int (1);
          else
             if not Is_Undef (Num_Elts) then
@@ -821,10 +856,18 @@ package body GNATLLVM.Types is
       Align   : constant Nat      := Get_Alloc_Alignment (GT, A_GT, E);
       Align_V : constant GL_Value := Size_Const_Int (ULL (Align));
       Size    : GL_Value          :=
-        Get_Alloc_Size (GT, A_GT, Value, Max_Size);
+        Get_Alloc_Size_In_Bytes (GT, A_GT, Value, Max_Size);
       Result  : GL_Value;
 
    begin
+      --  Size may be an unsigned type, but some of the allocators take a
+      --  signed type. For consistency, convert it to a signed type with
+      --  overflow checking. We'll test for overflow below.
+
+      Size := Convert (Size, Make_GT_Alternative
+                         (Signed_GL_Type (Related_Type (Size)),
+                          Check_Overflow => True));
+
       --  Check that we aren't violating any restrictions
 
       if Present (N)
@@ -857,13 +900,11 @@ package body GNATLLVM.Types is
       --  type and the number of elements isn't a constant, make sure that
       --  it's at least one byte.
 
-      elsif Present (E)
-        and then Is_Aliased (E)
-        and then Is_Array_Type (A_GT)
+      elsif Present (E) and then Is_Aliased (E) and then Is_Array_Type (A_GT)
         and then not Is_Constr_Array_Subt_With_Bounds (GT)
         and then not Is_Constant (Size)
       then
-         Size := Build_Max (Size, Size_Const_Int (1));
+         Size := Build_Max (Size, Convert (Size_Const_Int (1), Size));
       end if;
 
       --  If no procedure was specified, use the default memory allocation
@@ -872,7 +913,7 @@ package body GNATLLVM.Types is
       --  than the system allocator alignment.
 
       if No (Proc) and then Align <= Get_System_Allocator_Alignment * BPU then
-         Result := Call (Get_Default_Alloc_Fn, (1 => To_Bytes (Size)));
+         Result := Call (Get_Default_Alloc_Fn, (1 => Size));
 
       --  Otherwise, if we can use the default memory allocation
       --  function but have to overalign, increase the size by both
@@ -882,18 +923,20 @@ package body GNATLLVM.Types is
 
       elsif No (Proc) then
          declare
-            Ptr_Size   : constant GL_Value := Get_Type_Size (A_Char_GL_Type);
-            Total_Size : constant GL_Value := Size + Align + Ptr_Size;
+            Ptr_Size   : constant GL_Value :=
+              Get_Type_Size_In_Bytes (A_Char_GL_Type);
+            Total_Size : constant GL_Value :=
+              Size + To_Bytes (Align) + Convert (Ptr_Size, Size);
             Alloc_R    : constant GL_Value :=
-              Call (Get_Default_Alloc_Fn, (1 => To_Bytes (Total_Size)));
+              Call (Get_Default_Alloc_Fn, (1 => Total_Size));
             Alloc      : constant GL_Value :=
               (if   Is_Pointer (Alloc_R)
                then Ptr_To_Int (Alloc_R, Address_GL_Type) else Alloc_R);
             Aligned    : constant GL_Value :=
-              Align_To (Address_Add (Alloc, To_Bytes (Ptr_Size)),
-                        Get_System_Allocator_Alignment, To_Bytes (Align));
-            Ptr_Loc    : constant GL_Value :=
-              Address_Sub (Aligned, To_Bytes (Ptr_Size));
+              Align_To_In_Bytes (Alloc + Ptr_Size,
+                                 To_Bytes (Get_System_Allocator_Alignment),
+                                 To_Bytes (Align));
+            Ptr_Loc    : constant GL_Value := Aligned - Ptr_Size;
 
          begin
             --  It may have been the case that Size didn't oveflow until
@@ -919,16 +962,15 @@ package body GNATLLVM.Types is
       elsif Is_Record_Type (Full_Etype (Pool)) then
          Result :=
            Call_Alloc (Proc, N,
-                       (1 => Ptr_To_Ref (Emit_Entity (Pool),
-                                         Full_GL_Type (First_Formal (Proc))),
-                        2 => To_Bytes (Size),
+                       (1 => G_Is_Ref (Emit_Entity (Pool),
+                                       Full_GL_Type (First_Formal (Proc))),
+                        2 => Size,
                         3 => To_Bytes (Align_V)));
 
       --  Otherwise, this is the secondary stack
 
       else
-         Result := Call_Alloc (Proc, N, (1 => To_Bytes (Size),
-                                         2 => To_Bytes (Align_V)));
+         Result := Call_Alloc (Proc, N, (1 => Size, 2 => To_Bytes (Align_V)));
       end if;
 
       --  If this is for a non-default storage model, indicate that
@@ -987,7 +1029,7 @@ package body GNATLLVM.Types is
 
       declare
          Size    : constant GL_Value :=
-           Get_Alloc_Size (DT, Alloc_GT, Conv_V, For_Dealloc => True);
+           Get_Alloc_Size_In_Bytes (DT, Alloc_GT, Conv_V, For_Dealloc => True);
          Align   : constant Nat      :=
            Get_Alloc_Alignment (DT, Alloc_GT, Empty);
          Align_V : constant GL_Value := Size_Const_Int (ULL (Align));
@@ -1015,8 +1057,8 @@ package body GNATLLVM.Types is
                Addr       : constant GL_Value :=
                  Ptr_To_Int (Free_V, Address_GL_Type);
                Ptr_Size   : constant GL_Value :=
-                 Get_Type_Size (A_Char_GL_Type);
-               Ptr_Loc    : constant GL_Value := Addr - To_Bytes (Ptr_Size);
+                 Get_Type_Size_In_Bytes (A_Char_GL_Type);
+               Ptr_Loc    : constant GL_Value := Addr - Ptr_Size;
                Ptr_Addr   : constant GL_Value :=
                  Load (Int_To_Ref (Ptr_Loc, A_Char_GL_Type));
 
@@ -1035,11 +1077,10 @@ package body GNATLLVM.Types is
 
          elsif Is_Record_Type (Full_Etype (Pool)) then
             Call_Dealloc (Proc,
-                          (1 => Ptr_To_Ref (Emit_Entity (Pool),
-                                            Full_GL_Type
-                                              (First_Formal (Proc))),
+                          (1 => G_Is_Ref (Emit_Entity (Pool),
+                                          Full_GL_Type (First_Formal (Proc))),
                            2 => Ptr_To_Address_Type (Free_V),
-                           3 => To_Bytes (Size),
+                           3 => Size,
                            4 => To_Bytes (Align_V)));
 
             --  Otherwise, this is the secondary stack and we just call
@@ -1047,7 +1088,7 @@ package body GNATLLVM.Types is
 
          else
             Call_Dealloc (Proc, (1 => Ptr_To_Address_Type (Free_V),
-                                 2 => To_Bytes (Size)));
+                                 2 => Size));
          end if;
       end;
    end Heap_Deallocate;
@@ -1109,7 +1150,8 @@ package body GNATLLVM.Types is
             (1 => To_Primitive (Emit_Entity (SM_Object (Src))),
              2 => Prepare_SM_Copy_Host (Dest),
              3 => Prepare_SM_Copy_Target (Src),
-             4 => Get (Size, Data)));
+             4 => Get (Size, Data)),
+            E => SM_Copy_From (Src));
    end Call_SM_Copy_From;
 
    ---------------------
@@ -1122,7 +1164,8 @@ package body GNATLLVM.Types is
             (1 => To_Primitive (Emit_Entity (SM_Object (Dest))),
              2 => Prepare_SM_Copy_Target (Dest),
              3 => Prepare_SM_Copy_Host (Src),
-             4 => Get (Size, Data)));
+             4 => Get (Size, Data)),
+           E => SM_Copy_To (Dest));
    end Call_SM_Copy_To;
 
    ------------------
@@ -1131,6 +1174,13 @@ package body GNATLLVM.Types is
 
    function To_Size_Type (V : GL_Value) return GL_Value is
      (Convert (V, Size_GL_Type));
+
+   ---------------------
+   -- To_Bitsize_Type --
+   ---------------------
+
+   function To_Bitsize_Type (V : GL_Value) return GL_Value is
+     (Convert (V, Bitsize_GL_Type));
 
    ------------------------
    -- Get_Type_Alignment --
@@ -1228,13 +1278,15 @@ package body GNATLLVM.Types is
          Our_Size     : Result;
 
       begin
-         --  If a value was specified and it's data, then it must be of a
-         --  fixed size. That's the size we're looking for.
+         --  If a value was specified and it's data and it's of the type
+         --  we're looking for, it must be of a fixed size. That's the size
+         --  we're looking for.
 
          if Present (V) and then Is_Data (V)
+           and then Related_Type (V) = Size_GT
            and then not Use_Max_Size and then not Unpad_Record
          then
-            Our_Size := From_Const (Get_Type_Size (+Type_Of (V)));
+            Our_Size := From_Const (Get_Type_Size (Type_Of (V)));
 
             --  However, if this is both bounds and data, we have to subtract
             --  the size of the bounds since we define the size of the
@@ -1251,19 +1303,19 @@ package body GNATLLVM.Types is
          --  unless we aren't to remove padding and this is a record type.
 
          elsif Present (Size_In_GT) and then not Unpad_Record then
-            return From_Const (Size_In_GT);
+            return From_Const (From_Bits (Size_In_GT));
 
          --  If this is a subprogram type, it doesn't have a size
 
          elsif Ekind (GT) = E_Subprogram_Type then
-            return Empty_Result;
+            return No_Result;
 
          --  If this isn't a non-native type, then the size is the size of the
          --  LLVM type and unless we aren't to remove padding and this is a
          --  record type.
 
          elsif not Is_Nonnative_Type (GT) and then not Unpad_Record then
-            return From_Const (Get_Type_Size (+Type_Of (GT)));
+            return From_Const (Get_Type_Size (Type_Of (GT)));
 
          elsif Is_Record_Type (GT) then
             return Get_Record_Type_Size (Full_Etype (GT), V,
@@ -1277,7 +1329,7 @@ package body GNATLLVM.Types is
             return Get_Array_Type_Size (Full_Etype (GT), V, Use_Max_Size);
          else
             pragma Assert (Standard.False);
-            return Empty_Result;
+            return No_Result;
          end if;
 
       end Get_Type_Size;
@@ -1285,11 +1337,14 @@ package body GNATLLVM.Types is
 
    package LLVM_Size is
       new Size (Result                  => GL_Value,
-                Empty_Result            => No_GL_Value,
+                No_Result               => No_GL_Value,
                 From_Const              => From_Const,
                 Get_Record_Type_Size    => Get_Record_Type_Size,
                 Get_Unc_Array_Type_Size => Get_Unc_Array_Type_Size,
                 Get_Array_Type_Size     => Get_Array_Type_Size,
+                Get_Type_Size           => Get_Type_Size,
+                Get_Bound_Size          => Get_Bound_Size,
+                From_Bits               => Ident,
                 "-"                     => "-");
 
    function Get_Type_Size
@@ -1299,13 +1354,35 @@ package body GNATLLVM.Types is
       No_Padding : Boolean  := False) return GL_Value
      renames LLVM_Size.Get_Type_Size;
 
+   package LLVM_Size_In_Bytes is
+      new Size (Result                  => GL_Value,
+                No_Result               => No_GL_Value,
+                From_Const              => From_Const,
+                Get_Record_Type_Size    => Get_Record_Type_Size_In_Bytes,
+                Get_Unc_Array_Type_Size => Get_Unc_Array_Type_Size_In_Bytes,
+                Get_Array_Type_Size     => Get_Array_Type_Size_In_Bytes,
+                Get_Type_Size           => Get_Type_Size_In_Bytes,
+                Get_Bound_Size          => Get_Bound_Size_In_Bytes,
+                From_Bits               => To_Size_Bytes,
+                "-"                     => "-");
+
+   function Get_Type_Size_In_Bytes
+     (GT         : GL_Type;
+      V          : GL_Value := No_GL_Value;
+      Max_Size   : Boolean  := False;
+      No_Padding : Boolean  := False) return GL_Value
+     renames LLVM_Size_In_Bytes.Get_Type_Size;
+
    package IDS_Size is
       new Size (Result                  => IDS,
-                Empty_Result            => No_IDS,
+                No_Result               => No_IDS,
                 From_Const              => From_Const,
                 Get_Record_Type_Size    => Get_Record_Type_Size,
                 Get_Unc_Array_Type_Size => Get_Unc_Array_Type_Size,
                 Get_Array_Type_Size     => Get_Array_Type_Size,
+                Get_Type_Size           => Get_Type_Size,
+                Get_Bound_Size          => Get_Bound_Size,
+                From_Bits               => Ident,
                 "-"                     => "-");
 
    function Get_Type_Size
@@ -1317,11 +1394,14 @@ package body GNATLLVM.Types is
 
    package BA_Size is
       new Size (Result                  => BA_Data,
-                Empty_Result            => No_BA,
+                No_Result               => No_BA,
                 From_Const              => From_Const,
                 Get_Record_Type_Size    => Get_Record_Type_Size,
                 Get_Unc_Array_Type_Size => Get_Unc_Array_Type_Size,
                 Get_Array_Type_Size     => Get_Array_Type_Size,
+                Get_Type_Size           => Get_Type_Size,
+                Get_Bound_Size          => Get_Bound_Size,
+                From_Bits               => Ident,
                 "-"                     => "-");
 
    function Get_Type_Size
@@ -1331,11 +1411,49 @@ package body GNATLLVM.Types is
       No_Padding : Boolean  := False) return BA_Data
      renames BA_Size.Get_Type_Size;
 
-   --------------------
-   -- Get_Alloc_Size --
-   --------------------
+   -------------------
+   -- Get_Type_Size --
+   -------------------
 
-   function Get_Alloc_Size
+   function Get_Type_Size
+     (GT         : GL_Type;
+      V          : GL_Value := No_GL_Value;
+      Max_Size   : Boolean  := False;
+      No_Padding : Boolean  := False) return ULL
+   is
+      Result : constant GL_Value :=
+        Get_Type_Size (GT, V, Max_Size, No_Padding);
+
+   begin
+      pragma Assert (Is_A_Constant_Int (Result));
+
+      return Get_Const_Int_Value_ULL (Result);
+   end Get_Type_Size;
+
+   ----------------------------
+   -- Get_Type_Size_In_Bytes --
+   ----------------------------
+
+   function Get_Type_Size_In_Bytes
+     (GT         : GL_Type;
+      V          : GL_Value := No_GL_Value;
+      Max_Size   : Boolean  := False;
+      No_Padding : Boolean  := False) return ULL
+   is
+      Result : constant GL_Value :=
+        Get_Type_Size_In_Bytes (GT, V, Max_Size, No_Padding);
+
+   begin
+      pragma Assert (Is_A_Constant_Int (Result));
+
+      return Get_Const_Int_Value_ULL (Result);
+   end Get_Type_Size_In_Bytes;
+
+   -----------------------------
+   -- Get_Alloc_Size_In_Bytes --
+   -----------------------------
+
+   function Get_Alloc_Size_In_Bytes
      (GT          : GL_Type;
       Alloc_GT    : GL_Type;
       V           : GL_Value;
@@ -1346,10 +1464,10 @@ package body GNATLLVM.Types is
         Is_Class_Wide_Equivalent_Type (Alloc_GT);
       Size_GT    : constant GL_Type := GT_To_Use (GT, Alloc_GT);
       Size       : GL_Value         :=
-        Get_Type_Size (Size_GT,
-                       (if   not For_Dealloc and then Class_Wide
-                        then No_GL_Value else V),
-                       Max_Size => Max_Size);
+        Get_Type_Size_In_Bytes (Size_GT,
+                                (if   not For_Dealloc and then Class_Wide
+                                 then No_GL_Value else V),
+                                Max_Size => Max_Size);
       --  If we're allocating a classwide equivalent type, we want to ignore
       --  the initial value, but not if deallocating one.
 
@@ -1358,12 +1476,13 @@ package body GNATLLVM.Types is
       --  for unconstrained itself.
 
       if Is_Unconstrained_Array (GT) or else Type_Needs_Bounds (GT) then
-         Size := Align_To (Size + Get_Bound_Size (GT),
-                           Get_Type_Alignment (GT), Get_Bound_Alignment (GT));
+         Size := Align_To_In_Bytes (Size + Get_Bound_Size_In_Bytes (GT),
+                                    Get_Type_Alignment_In_Bytes (GT),
+                                    To_Bytes (Get_Bound_Alignment (GT)));
       end if;
 
       return Size;
-   end Get_Alloc_Size;
+   end Get_Alloc_Size_In_Bytes;
 
    -------------------------
    -- Get_Alloc_Alignment --
@@ -1387,11 +1506,11 @@ package body GNATLLVM.Types is
       return Nat'Max (Nat'Max (GT_Align, Bound_Align), E_Align);
    end Get_Alloc_Alignment;
 
-   ------------------
-   -- Compute_Size --
-   ------------------
+   ---------------------------
+   -- Compute_Size_In_Bytes --
+   ---------------------------
 
-   function Compute_Size
+   function Compute_Size_In_Bytes
      (Left_GT, Right_GT       : GL_Type;
       Left_Value, Right_Value : GL_Value;
       For_Assignment          : Boolean := False) return GL_Value
@@ -1451,9 +1570,9 @@ package body GNATLLVM.Types is
 
       --  Now we have everything we need
 
-      return Get_Type_Size (Size_GT, Size_Value,
-                            No_Padding => not Copy_Padding);
-   end Compute_Size;
+      return Get_Type_Size_In_Bytes (Size_GT, Size_Value,
+                                     No_Padding => not Copy_Padding);
+   end Compute_Size_In_Bytes;
 
    ------------------------------
    -- Get_Type_Size_Complexity --
@@ -1492,8 +1611,7 @@ package body GNATLLVM.Types is
       E      : constant Entity_Id            :=
         (if    Is_Entity_Name (Prefix (N)) then Entity (Prefix (N))
          elsif Nkind (Prefix (N)) = N_Selected_Component
-         then  Entity (Selector_Name (Prefix (N)))
-         else  Empty);
+         then  Selector_Field (Prefix (N)) else  Empty);
       Use_E  : constant Entity_Id            :=
          (if Present (E) then E else TE);
       Our_E  : constant Entity_Id            :=
@@ -1503,10 +1621,16 @@ package body GNATLLVM.Types is
    begin
       --  We have to be careful here because even though we don't
       --  usually need to evaluate the Prefix to get its size, we are
-      --  required to, so it must be static
+      --  required to, so it must be static.
 
       if No (E) and then not Is_No_Elab_Needed (Prefix (N)) then
          return No_Uint;
+      end if;
+
+      --  If Our_E is a field, make sure its record has been elaborated
+
+      if Ekind (Our_E) in Record_Field_Kind then
+         Elaborate_Scope (Our_E);
       end if;
 
       case Attr is
@@ -1523,14 +1647,14 @@ package body GNATLLVM.Types is
          when Attribute_Max_Size_In_Storage_Elements =>
             if Known_Esize (Our_E) and then Is_Static_SO_Ref (Esize (Our_E))
             then
-               Ret := Esize (Our_E) / BPU;
+               Ret := Esize (Our_E);
 
                if Is_Unconstrained_Array (TE) then
                   Ret := Ret + UI_From_GL_Value
-                    (To_Bytes (Get_Bound_Size (Default_GL_Type (TE))));
+                    (Get_Bound_Size (Default_GL_Type (TE)));
                end if;
 
-               return Ret;
+               return Ret / BPU;
             end if;
 
          when Attribute_Descriptor_Size =>
@@ -1675,7 +1799,7 @@ package body GNATLLVM.Types is
 
         or else (not Is_Dynamic_Size (GT)
                    and then Align <= Get_Bits_Per_Word * 2
-                   and then ULL (Align) = +Get_Type_Size (GT))
+                   and then ULL (Align) = Get_Type_Size (GT))
       then
          return;
       end if;
@@ -1754,17 +1878,11 @@ package body GNATLLVM.Types is
    end Emit_Expr;
 
    ---------------------------------
-   -- GL_Value_To_Node_Ref_Or_Val --
+   -- UI_Value_To_Node_Ref_Or_Val --
    ---------------------------------
 
-   function GL_Value_To_Node_Ref_Or_Val (V : GL_Value) return Node_Ref_Or_Val
-   is
-      Ret : constant Uint := +V;
-
-   begin
-      return (if   Ret < 0 then Create_Node (Negate_Expr, UI_Negate (Ret))
-              else Ret);
-   end GL_Value_To_Node_Ref_Or_Val;
+   function UI_Value_To_Node_Ref_Or_Val (V : Uint) return Node_Ref_Or_Val is
+     ((if V < 0 then Create_Node (Negate_Expr, UI_Negate (V)) else V));
 
    ---------------------
    -- Annotated_Value --
@@ -1785,7 +1903,7 @@ package body GNATLLVM.Types is
       --  Otherwise, we have a constant. If negative, make a Negate_Expr.
 
       else
-         return GL_Value_To_Node_Ref_Or_Val (V.C_Value);
+         return UI_Value_To_Node_Ref_Or_Val (V.C_Value);
       end if;
    end Annotated_Value;
 
@@ -1822,14 +1940,7 @@ package body GNATLLVM.Types is
    -- Unop --
    ----------
 
-   function Unop
-     (V    : BA_Data;
-      F    : Unop_Access;
-      C    : TCode;
-      Name : String := "") return BA_Data
-   is
-      Result   : GL_Value;
-
+   function Unop (V : BA_Data; F : Unop_Access; C : TCode) return BA_Data is
    begin
       --  If we don't have an input, propagate that to the output.
 
@@ -1837,17 +1948,15 @@ package body GNATLLVM.Types is
          return V;
 
       --  If we have a constant, perform the operation on the constant and
-      --  return it unless it overflowed.
+      --  return it.
 
       elsif Is_Const (V) then
-         Result := F (V.C_Value, Name);
-         return (if   Overflowed (Result) or else Is_Undef (Result)
-                 then No_BA else (False, Result, No_Uint));
+         return (False, V.GT, F (V.C_Value), No_Uint);
 
       --  Otherwise, create a new representation tree node
 
       else
-         return (False, No_GL_Value, Create_Node (C, V.T_Value));
+         return (False, V.GT, No_Uint, Create_Node (C, V.T_Value));
       end if;
 
    end Unop;
@@ -1857,27 +1966,16 @@ package body GNATLLVM.Types is
    -----------
 
    function Binop
-     (LHS, RHS : BA_Data;
-      F        : Binop_Access;
-      C        : TCode;
-      Name     : String := "") return BA_Data
+     (LHS, RHS : BA_Data; F : Binop_Access; C : TCode) return BA_Data
    is
-      Result         : GL_Value;
       LHS_Op, RHS_Op : Node_Ref_Or_Val;
 
    begin
       --  If both are constants, do the operation as a constant and return
-      --  that value unless it overflows. If it overflows, return a Uint.
+      --  that value.
 
       if Is_Const (LHS) and then Is_Const (RHS) then
-         Result := F (LHS.C_Value, RHS.C_Value, Name);
-         return (if    Overflowed (Result)
-                 then  (False, No_GL_Value,
-                        Create_Node
-                          (C, GL_Value_To_Node_Ref_Or_Val (LHS.C_Value),
-                           GL_Value_To_Node_Ref_Or_Val (RHS.C_Value)))
-                 elsif Is_Undef (Result)
-                 then  No_BA else (False, Result, No_Uint));
+         return (False, LHS.GT, F (LHS.C_Value, RHS.C_Value), No_Uint);
       end if;
 
       --  Otherwise, get our two operands as a node reference or Uint
@@ -1894,7 +1992,7 @@ package body GNATLLVM.Types is
       --  should be in the RHS.
 
       else
-         return (False, No_GL_Value,
+         return (False, LHS.GT, No_Uint,
                  Create_Node (C, (if   Is_Static_SO_Ref (LHS_Op)
                                   then RHS_Op else LHS_Op),
                               (if   Is_Static_SO_Ref (LHS_Op)
@@ -1912,11 +2010,17 @@ package body GNATLLVM.Types is
       LHS, RHS : BA_Data;
       Name     : String := "") return BA_Data
    is
+      pragma Unreferenced (Name);
       type C_Map is array (Int_Predicate_T range <>) of TCode;
+      type U_Map is array (Int_Predicate_T range <>) of Cmpop_Access;
       Codes          : constant C_Map :=
         (Int_EQ => Eq_Expr, Int_NE => Ne_Expr,
          Int_UGT | Int_SGT => Gt_Expr, Int_UGE | Int_SGE => Ge_Expr,
          Int_ULT | Int_SLT => Lt_Expr, Int_ULE | Int_SLE => Le_Expr);
+      Ops            : constant U_Map :=
+        (Int_EQ => UI_Eq'Access, Int_NE => UI_Ne'Access,
+         Int_UGT | Int_SGT => UI_Gt'Access, Int_UGE | Int_SGE => UI_Ge'Access,
+         Int_ULT | Int_SLT => UI_Lt'Access, Int_ULE | Int_SLE => UI_Le'Access);
       LHS_Op, RHS_Op : Node_Ref_Or_Val;
 
    begin
@@ -1924,7 +2028,10 @@ package body GNATLLVM.Types is
       --  that value.
 
       if Is_Const (LHS) and then Is_Const (RHS) then
-         return (False, I_Cmp (Op, LHS.C_Value, RHS.C_Value, Name), No_Uint);
+         return (False, Boolean_GL_Type,
+                 (if   Ops (Op)(LHS.C_Value, RHS.C_Value)
+                  then Uint_1 else Uint_0),
+                 No_Uint);
       end if;
 
       --  Otherwise, get our two operands as a node reference or Uint
@@ -1940,7 +2047,8 @@ package body GNATLLVM.Types is
       --  Otherwise, build and return a node
 
       else
-         return (False, No_GL_Value, Create_Node (Codes (Op), LHS_Op, RHS_Op));
+         return (False, Boolean_GL_Type, No_Uint,
+                 Create_Node (Codes (Op), LHS_Op, RHS_Op));
       end if;
 
    end I_Cmp;
@@ -1950,14 +2058,71 @@ package body GNATLLVM.Types is
    ---------------
 
    function Build_Min (V1, V2 : BA_Data; Name : String := "") return BA_Data is
-     (Binop (V1, V2, Build_Min'Access, Min_Expr, Name));
+     (Binop (V1, V2, UI_Min'Access, Min_Expr));
 
    ---------------
    -- Build_Max --
    ---------------
 
    function Build_Max (V1, V2 : BA_Data; Name : String := "") return BA_Data is
-     (Binop (V1, V2, Build_Max'Access, Max_Expr, Name));
+     (Binop (V1, V2, UI_Max'Access, Max_Expr));
+
+   ---------------
+   -- Build_And --
+   ---------------
+
+   function Build_And (V1, V2 : BA_Data; Name : String := "") return BA_Data is
+   begin
+      pragma Unreferenced (Name);
+
+      --  We assume here that this is being used for alignment, so that the
+      --  second operand is the negative of a constant power of 2, but it's
+      --  not worth checking for.
+
+      if Is_Const (V1) and then Is_Const (V2) then
+         return (False, V1.GT, UI_Mul (UI_Div (V1.C_Value, V2.C_Value),
+                                      V2.C_Value), No_Uint);
+      else
+         --  Otherwise, we call Binop for simplicity, but note that the
+         --  second operand will never be used because we've tested for
+         --  the constant case.
+
+         return Binop (V1, V2, UI_Add'Access, Bit_And_Expr);
+      end if;
+
+   end Build_And;
+
+   --------------
+   -- Truth_Or --
+   --------------
+
+   function Truth_Or (V1, V2 : BA_Data; Name : String := "") return BA_Data is
+   begin
+      pragma Unreferenced (Name);
+
+      --  If one operand is zero, the result is the other
+
+      if Is_Const_0 (V1) then
+         return V2;
+      elsif Is_Const_1 (V2) then
+         return V2;
+
+      --  Otherwise, if both operands are constants, the result is
+      --  easy to compute.
+
+      elsif Is_Const (V1) and then Is_Const (V2) then
+         return (False, Boolean_GL_Type,
+                (if   Is_Const_0 (V1) and then Is_Const_1 (V2) then Uint_0
+                 else Uint_1),
+                 No_Uint);
+      else
+         --  Otherwise, we call Binop for simplicity, but note that the
+         --  second operand will never be used because we've tested for
+         --  the constant case.
+
+         return Binop (V1, V2, UI_Add'Access, Truth_Or_Expr);
+      end if;
+   end Truth_Or;
 
    ------------------
    -- Build_Select --
@@ -1990,7 +2155,7 @@ package body GNATLLVM.Types is
       --  Otherwise, build and return a node
 
       else
-         return (False, No_GL_Value,
+         return (False, V_Then.GT, No_Uint,
                  Create_Node (Cond_Expr, If_Op, Then_Op, Else_Op));
       end if;
 
@@ -2006,15 +2171,43 @@ package body GNATLLVM.Types is
       pragma Unreferenced (LHS);
       SO_Info : Dynamic_SO_Ref := Get_SO_Ref (N);
 
+      function Create_Var_Node return Dynamic_SO_Ref;
+      --  Create a Dynamic_Val node that refers to N.
+
+      function Create_Var_Node return Dynamic_SO_Ref is
+      begin
+         --  Negate the result of Create_Dynamic_SO_Ref so that the
+         --  value in the back-annotations is positive.  This
+         --  preserves the expected behavior when printing the
+         --  annotations, e.g., with -gnatR3.  Note also that the
+         --  encoding of dynamic SO ref used here is also known by the
+         --  debuginfo generator and is used to extract the entity
+         --  from the back-annotations.
+         return Create_Node (Dynamic_Val, -Create_Dynamic_SO_Ref (N));
+      end Create_Var_Node;
+
    begin
       --  If we didn't already get an SO_Ref for this expression, get one
 
       if No (SO_Info) then
-         --  If this expression contains a discriminant, build tree nodes
-         --  corresponding to that discriminant. If we have an unsupported
-         --  node, return no value.
+         --  See if this is a constant
 
-         if Contains_Discriminant (N) then
+         if Is_No_Elab_Needed (N) then
+            declare
+               Result : constant GL_Value := Emit_Expression (N);
+
+            begin
+               if not Overflowed (Result) and then not Is_Undef (Result) then
+                  return (False, Related_Type (Result),
+                          UI_From_GL_Value (Result), No_Uint);
+               else
+                  --  Note that the dynamic SO ref used here is also
+                  --  known by the debuginfo generator.
+                  SO_Info := Create_Var_Node;
+               end if;
+            end;
+
+         else
             declare
                Result   : BA_Data := No_BA;
                Attr     : Attribute_Id;
@@ -2025,6 +2218,8 @@ package body GNATLLVM.Types is
                   when N_Identifier =>
                      if  Ekind (Entity (N)) = E_Discriminant then
                         SO_Info := Create_Discrim_Ref (Entity (N));
+                     else
+                        SO_Info := Create_Var_Node;
                      end if;
 
                   when N_Attribute_Reference =>
@@ -2093,30 +2288,15 @@ package body GNATLLVM.Types is
                      null;
                end case;
 
-               if Present (Result) then
+               if Present (SO_Info) then
+                  --  Already set above.
+                  null;
+               elsif Present (Result) then
                   SO_Info := Annotated_Value (Result);
+               elsif not Contains_Discriminant (N) then
+                  SO_Info := Create_Var_Node;
                end if;
             end;
-
-         --  Otherwise, see if this is a constant
-
-         elsif Is_No_Elab_Needed (N) then
-            declare
-               Result : constant GL_Value := Emit_Expression (N);
-
-            begin
-               if not Overflowed (Result) and then not Is_Undef (Result) then
-                  return (False, Result, No_Uint);
-               else
-                  SO_Info :=
-                    Create_Node (Dynamic_Val, +Var_Idx_For_BA);
-                  Var_Idx_For_BA := Var_Idx_For_BA + 1;
-               end if;
-            end;
-
-         else
-            SO_Info := Create_Node (Dynamic_Val, +Var_Idx_For_BA);
-            Var_Idx_For_BA := Var_Idx_For_BA + 1;
          end if;
 
          --  Save the computed value, if any
@@ -2128,7 +2308,7 @@ package body GNATLLVM.Types is
 
       --  And now return the value
 
-      return (No (SO_Info), No_GL_Value, SO_Info);
+      return (No (SO_Info), Bitsize_GL_Type, No_Uint, SO_Info);
    end Emit_Expr;
 
    ------------------
@@ -2140,7 +2320,7 @@ package body GNATLLVM.Types is
       if No (V) then
          Write_Line ("None");
       elsif Is_Const (V) then
-         Dump_LLVM_Value (+V.C_Value);
+         pid (V.C_Value);
       else
          lgx (V.T_Value);
       end if;

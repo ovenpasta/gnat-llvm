@@ -18,6 +18,7 @@
 with Einfo.Utils;  use Einfo.Utils;
 with Repinfo;      use Repinfo;
 with Sem_Util;     use Sem_Util;
+with Uintp.LLVM;   use Uintp.LLVM;
 
 with GNATLLVM.GLValue;      use GNATLLVM.GLValue;
 with GNATLLVM.Instructions; use GNATLLVM.Instructions;
@@ -88,6 +89,11 @@ package GNATLLVM.Types is
      with Pre  => TE = Get_Fullest_View (TE),
           Post => Present (Type_Of'Result), Inline;
    --  Given a GNAT type TE, return the corresponding MD_Type
+
+   procedure Elaborate       (TE : Void_Or_Type_Kind_Id) with Inline;
+   procedure Elaborate_Etype (N  : N_Has_Etype_Id)       with Inline;
+   procedure Elaborate_Scope (F  : Record_Field_Kind_Id) with Inline;
+   --  Shortcuts to force elaboration of types
 
    procedure Check_OK_For_Atomic_Type
      (GT : GL_Type; E : Entity_Id; Is_Component : Boolean := False)
@@ -199,8 +205,7 @@ package GNATLLVM.Types is
    function Build_Struct_Type
      (Types       : Type_Array;
       Packed      : Boolean       := False;
-      Name        : Name_Id       := No_Name;
-      Field_Names : Name_Id_Array := (1 .. 0 => <>)) return Type_T
+      Name        : Name_Id       := No_Name) return Type_T
      with Post => Present (Build_Struct_Type'Result);
    --  Build an LLVM struct type containing the specified types. If Name
    --  if specified, this is a named LLVM struct type, otherwise it's
@@ -302,34 +307,55 @@ package GNATLLVM.Types is
       then To_Bits (Store_Size_Of_Type (Module_Data_Layout, T))
       else To_Bits (ABI_Size_Of_Type (Module_Data_Layout, T)))
      with Pre => Present (T);
-   --  Return the size of an LLVM type, in bits. For structures, we want to
-   --  return the actual size, not including padding, but for other types
-   --  we need the size, including padding. This is important for some of
-   --  the FP types.
+   function Get_Type_Size_In_Bytes (T : Type_T) return ULL is
+     (if   Get_Type_Kind (T) = Struct_Type_Kind
+      then Store_Size_Of_Type (Module_Data_Layout, T)
+      else ABI_Size_Of_Type (Module_Data_Layout, T))
+     with Pre => Present (T);
+   --  Return the size of an LLVM type, in bits or bytes. For structures,
+   --  we want to return the actual size, not including padding, but for
+   --  other types we need the size, including padding. This is important
+   --  for some of the FP types.
 
    function Get_Type_Size (T : Type_T) return GL_Value is
-     (Size_Const_Int (Get_Type_Size (T)))
+     (Bitsize_Const_Int (Get_Type_Size (T)))
      with Pre => Present (T), Post => Present (Get_Type_Size'Result);
-   --  Return the size of an LLVM type, in bytes, as an LLVM constant
+   function Get_Type_Size_In_Bytes (T : Type_T) return GL_Value is
+     (Size_Const_Int (Get_Type_Size_In_Bytes (T)))
+     with Pre => Present (T), Post => Present (Get_Type_Size_In_Bytes'Result);
+   --  Return the size of an LLVM type, in bit or bytes, as an LLVM constant
 
-   function Get_Scalar_Bit_Size (T : Type_T) return ULL is
-     (Size_Of_Type_In_Bits (Module_Data_Layout, T))
+   function Get_Scalar_Size (T : Type_T) return Nat is
+     (Nat (Size_Of_Type_In_Bits (Module_Data_Layout, T)))
      with Pre => Present (T);
-   --  Return the size of an LLVM type, in bits
+   function Get_Scalar_Size_In_Bytes (T : Type_T) return Nat is
+     (To_Bytes (Nat (Size_Of_Type_In_Bits (Module_Data_Layout, T))))
+     with Pre => Present (T);
+   --  Return the size of an LLVM type, in bits or bytes
 
    function Get_Type_Alignment (T : Type_T) return Nat is
      (To_Bits (Nat (ABI_Alignment_Of_Type (Module_Data_Layout, T))))
      with Pre => Present (T);
-   --  Return the alignment of an LLVM type, in bits
+   function Get_Type_Alignment_In_Bytes (T : Type_T) return Nat is
+     (Nat (ABI_Alignment_Of_Type (Module_Data_Layout, T)))
+     with Pre => Present (T);
+   --  Return the alignment of an LLVM type, expressed either in bits of bytes
 
    function Get_Preferred_Type_Alignment (T : Type_T) return Nat is
      (To_Bits (Nat (Preferred_Alignment_Of_Type (Module_Data_Layout, T))))
      with Pre => Present (T);
-   --  Return the preferred alignment of an LLVM type, in bits
+   function Get_Preferred_Type_Alignment_In_Bytes (T : Type_T) return Nat is
+     (Nat (Preferred_Alignment_Of_Type (Module_Data_Layout, T)))
+     with Pre => Present (T);
+   --  Return the preferred alignment of an LLVM type, expressed in bits or
+   --  bytes.
 
    function Get_Type_Alignment (T : Type_T) return GL_Value is
-     (Size_Const_Int (ULL (Nat'(Get_Type_Alignment (T)))));
-   --  Return the alignment of an LLVM type, in bytes, as an LLVM constant
+     (Bitsize_Const_Int (ULL (Nat'(Get_Type_Alignment (T)))));
+   function Get_Type_Alignment_In_Bytes (T : Type_T) return GL_Value is
+     (Bitsize_Const_Int (ULL (Nat'(Get_Type_Alignment_In_Bytes (T)))));
+   --  Return the alignment of an LLVM type, expressed either in bits or
+   --  bytes, as an LLVM constant of type Bitsize_Type.
 
    function ULL_Align (C : ULL) return Nat;
    --  Return the maximum alignment that a constant C, representing a
@@ -404,11 +430,19 @@ package GNATLLVM.Types is
    function To_Size_Type (V : GL_Value) return GL_Value
      with Pre  => Present (V),
           Post => Type_Of (To_Size_Type'Result) = Size_MD;
-   --  Convert V to Size_Type. This is always Size_Type's width and
-   --  signedness, but may actually be a different GNAT type.
+   function To_Bitsize_Type (V : GL_Value) return GL_Value
+     with Pre  => Present (V),
+          Post => Type_Of (To_Bitsize_Type'Result) = Bitsize_MD;
+   --  Convert V to Size_Type. This is always Size_Type or Bitsize_Type's
+   --  width and signedness, but may actually be a different GNAT type.
 
    function Get_Type_Alignment
      (GT : GL_Type; Use_Specified : Boolean := True) return Nat
+     with Pre => Present (GT);
+   function Get_Type_Alignment_In_Bytes
+     (GT : GL_Type; Use_Specified : Boolean := True) return Nat
+   is
+     (To_Bytes (Get_Type_Alignment (GT, Use_Specified)))
      with Pre => Present (GT);
    --  Return the alignment of a type. If Use_Specified is False, ignore a
    --  specified alignment.
@@ -419,27 +453,45 @@ package GNATLLVM.Types is
       Max_Size   : Boolean  := False;
       No_Padding : Boolean  := False) return GL_Value
      with Pre => Present (GT), Post => Present (Get_Type_Size'Result);
-   --  Return the size of a type, in bytes, as a GL_Value. If TE is an
+   function Get_Type_Size_In_Bytes
+     (GT         : GL_Type;
+      V          : GL_Value := No_GL_Value;
+      Max_Size   : Boolean  := False;
+      No_Padding : Boolean  := False) return GL_Value
+     with Pre => Present (GT), Post => Present (Get_Type_Size_In_Bytes'Result);
+   function Get_Type_Size
+     (GT         : GL_Type;
+      V          : GL_Value := No_GL_Value;
+      Max_Size   : Boolean  := False;
+      No_Padding : Boolean  := False) return ULL
+     with Pre => Present (GT);
+   function Get_Type_Size_In_Bytes
+     (GT         : GL_Type;
+      V          : GL_Value := No_GL_Value;
+      Max_Size   : Boolean  := False;
+      No_Padding : Boolean  := False) return ULL
+     with Pre => Present (GT);
+   --  Return the size of a type, in bits or bytes, as a GL_Value. If TE is an
    --  unconstrained array type, V must be the value of the array. If
    --  Max_Size is true, we return the maximum size of the type. If
    --  No_Padding is true, we don't count any padding of the type.
 
-   function Compute_Size
+   function Compute_Size_In_Bytes
      (Left_GT, Right_GT       : GL_Type;
       Left_Value, Right_Value : GL_Value;
       For_Assignment          : Boolean := False) return GL_Value
      with Pre  => Present (Left_GT) and then Present (Right_GT)
                   and then Present (Right_Value),
-          Post =>  Present (Compute_Size'Result);
-   --  Used for comparison and assignment: compute the size to be used in
-   --  the operation. For_Assignment says which operation. Right_Value must
-   --  be specified. Left_Value is optional and will be specified in the
-   --  comparison case, but not the assignment case. If Right_Value is a
-   --  discriminated record, we assume here that the last call to
-   --  Emit_LValue was to compute Right_Value so that we can use
-   --  Get_Matching_Value to return the proper object. In the comparison
-   --  case, where Left_Value is specified, we can only be comparing
-   --  arrays, so we won't need to use Get_Matching_Value.
+          Post =>  Present (Compute_Size_In_Bytes'Result);
+   --  Used for comparison and assignment: compute the size in bytes to be
+   --  used in the operation. For_Assignment says which
+   --  operation. Right_Value must be specified. Left_Value is optional and
+   --  will be specified in the comparison case, but not the assignment
+   --  case. If Right_Value is a discriminated record, we assume here that
+   --  the last call to Emit_LValue was to compute Right_Value so that we
+   --  can use Get_Matching_Value to return the proper object. In the
+   --  comparison case, where Left_Value is specified, we can only be
+   --  comparing arrays, so we won't need to use Get_Matching_Value.
 
    function Get_Type_Size_Complexity
      (GT : GL_Type; Max_Size : Boolean := False) return Nat
@@ -479,8 +531,14 @@ package GNATLLVM.Types is
    function Is_Const  (V : IDS) return Boolean is
      (Present (V.Value) and then not Is_Undef (V.Value));
 
+   function Is_Const_0 (V : IDS) return Boolean is
+     (Present (V.Value) and then Is_Const_0 (V.Value));
+
+   function Is_Const_1 (V : IDS) return Boolean is
+     (Present (V.Value) and then Is_Const_1 (V.Value));
+
    function Const (C : ULL; Sign_Extend : Boolean := False) return IDS is
-     ((False,  Size_Const_Int (C, Sign_Extend)))
+     ((False,  Bitsize_Const_Int (C, Sign_Extend)))
      with Post => Is_Const (Const'Result);
 
    function Const_Int (GT : GL_Type; C : Uint) return IDS is
@@ -500,7 +558,7 @@ package GNATLLVM.Types is
      with Pre => Present (V);
 
    function Related_Type (V : IDS) return GL_Type is
-     (if   No (V) or else V = Var_IDS then Size_GL_Type
+     (if   No (V) or else V = Var_IDS then Bitsize_GL_Type
       else Related_Type (V.Value))
      with Pre => Present (V);
 
@@ -629,7 +687,10 @@ package GNATLLVM.Types is
       Is_None     : Boolean;
       --  True if this is to be treated as an empty entry
 
-      C_Value     : GL_Value;
+      GT          : GL_Type;
+      --  The type being used; we use this for signedness
+
+      C_Value     : Uint;
       --  If a constant, the value of that constant
 
       T_Value     : Node_Ref_Or_Val;
@@ -640,60 +701,57 @@ package GNATLLVM.Types is
 
    type BA_Data_Array is array (Nat range <>) of BA_Data;
 
-   No_BA   : constant BA_Data := (True,  No_GL_Value, No_Uint);
+   No_BA   : constant BA_Data := (True, No_GL_Type, No_Uint, No_Uint);
 
    function No      (V : BA_Data) return Boolean is (V =  No_BA);
    function Present (V : BA_Data) return Boolean is (V /= No_BA);
 
    --  To simplify the operations below, define access types for unary
-   --  and binary operations on GL_Values.
+   --  and binary operations on Uints.
 
-   type Unop_Access is access
-     function (V : GL_Value; Name : String := "") return GL_Value;
-   type Binop_Access is access
-     function (LHS, RHS : GL_Value; Name : String := "") return GL_Value;
+   type Unop_Access  is access function (V : Valid_Uint) return Valid_Uint;
+   type Binop_Access is
+     access function (LHS, RHS : Valid_Uint) return Valid_Uint;
+   type Cmpop_Access is access function (LHS, RHS : Valid_Uint) return Boolean;
 
    function Is_Const  (V : BA_Data) return Boolean is
-     (Present (V.C_Value) and then not Overflowed (V.C_Value)
-        and then not Is_Undef (V.C_Value));
+     (Present (V.C_Value));
 
    function Const_Val_ULL (V : BA_Data) return ULL is
-     (+V.C_Value)
+     (UI_To_ULL (V.C_Value))
      with Pre => Is_Const (V);
 
    function Const_Int (V : BA_Data) return LLI is
-     (+V.C_Value)
+     (LLI (UI_To_ULL (V.C_Value)))
      with Pre => Is_Const (V);
+   --  ??  The above is wrong, but we need to clean up the UI conversion
+   --  functions to fix properly.
 
-   function Overflowed (V : BA_Data) return Boolean is
-     (Present (V) and then not V.Is_None and then Present (V.C_Value)
-        and then Overflowed (V.C_Value));
+   function Overflowed (Unused_V : BA_Data) return Boolean is
+     (False);
 
    function Is_Const_0 (V : BA_Data) return Boolean is
-     (Is_Const (V) and then not Overflowed (V)
-        and then Is_Const_Int_Value (V.C_Value, 0));
+     (Is_Const (V) and then V.C_Value = Uint_0);
 
    function Is_Const_1 (V : BA_Data) return Boolean is
-     (Is_Const (V) and then not Overflowed (V)
-        and then Is_Const_Int_Value (V.C_Value, 1));
+     (Is_Const (V) and then V.C_Value = Uint_1);
 
    function Related_Type (V : BA_Data) return GL_Type is
-     (if   No (V) or else No (V.C_Value) then Size_GL_Type
-      else Related_Type (V.C_Value))
+     (V.GT)
      with Pre => Present (V);
 
    function Const
-     (C : ULL; Sign_Extend : Boolean := False) return BA_Data
+     (C : ULL; Unused_Sign_Extend : Boolean := False) return BA_Data
    is
-     ((False,  Size_Const_Int (C, Sign_Extend), No_Uint))
+     ((False, Bitsize_GL_Type, UI_From_ULL (C), No_Uint))
      with Post => Is_Const (Const'Result);
 
    function Const (C : Uint) return BA_Data is
-     ((False, Size_Const_Int (C), No_Uint))
+     ((False, No_GL_Type, C, No_Uint))
      with Pre => Present (C), Post => Is_Const (Const'Result);
 
    function Const_Int (GT : GL_Type; C : Uint) return BA_Data is
-     ((False, Const_Int (GT, C), No_Uint))
+     ((False, GT, C, No_Uint))
      with Pre  => Present (GT) and then Present (C),
           Post => Is_Const (Const_Int'Result);
 
@@ -703,8 +761,8 @@ package GNATLLVM.Types is
    --  conversion can't be done.
 
    function SO_Ref_To_BA (V : SO_Ref) return BA_Data is
-     ((if   Is_Static_SO_Ref (V) then Const_Int (Size_GL_Type, V)
-       else (False, No_GL_Value, V)));
+     ((if   Is_Static_SO_Ref (V) then (False, Bitsize_GL_Type, V, No_Uint)
+       else (False, Bitsize_GL_Type, No_Uint, V)));
    --  Likewise, but in the opposite direction
 
    function Annotated_Object_Size
@@ -717,23 +775,18 @@ package GNATLLVM.Types is
    --  align the size to the alignment. If Want_Max is True, we want the
    --  maximum size of GT, if it's an unconstrained record.
 
-   function Unop
-     (V    : BA_Data;
-      F    : Unop_Access;
-      C    : TCode;
-      Name : String := "") return BA_Data;
+   function Unop (V : BA_Data; F : Unop_Access; C : TCode) return BA_Data;
    --  Perform the operation on V defined by F (which is how to modify the
    --  GL_Value) and C (which is how to make a representation tree).
 
    function Binop
      (LHS, RHS : BA_Data;
       F        : Binop_Access;
-      C        : TCode;
-      Name     : String := "") return BA_Data;
+      C        : TCode) return BA_Data;
    --  Likewise, but for a binary operation.
 
-   function Neg (V : BA_Data; Name : String := "") return BA_Data is
-     (Unop (V, Neg'Access, Negate_Expr, Name));
+   function Neg (V : BA_Data; Unused_Name : String := "") return BA_Data is
+     (Unop (V, UI_Negate'Access, Negate_Expr));
 
    function Get_Type_Size
      (GT         : GL_Type;
@@ -753,28 +806,38 @@ package GNATLLVM.Types is
    --  array of size zero with a variable-sized component as being zero
    --  (fixed) size, which can cause us to generate code at library level.
 
-   function Add (LHS, RHS : BA_Data; Name : String := "") return BA_Data is
+   function Add
+      (LHS, RHS : BA_Data; Unused_Name : String := "") return BA_Data
+   is
      ((if    Is_Const_0 (LHS) then RHS
        elsif Is_Const_0 (RHS) then LHS
-       else  Binop (LHS, RHS, Add'Access, Plus_Expr, Name)));
+       else  Binop (LHS, RHS, UI_Add'Access, Plus_Expr)));
 
-   function Sub (LHS, RHS : BA_Data; Name : String := "") return BA_Data is
+   function Sub
+     (LHS, RHS : BA_Data; Unused_Name : String := "") return BA_Data
+   is
      ((if    Is_Const_0 (RHS) then LHS
-       elsif Is_Const_0 (LHS) then Neg (RHS, Name)
-       else  Binop (LHS, RHS, Sub'Access, Minus_Expr, Name)));
+       elsif Is_Const_0 (LHS) then Neg (RHS)
+       else  Binop (LHS, RHS, UI_Sub'Access, Minus_Expr)));
 
-   function Mul (LHS, RHS : BA_Data; Name : String := "") return BA_Data is
+   function Mul
+     (LHS, RHS : BA_Data; Unused_Name : String := "") return BA_Data
+   is
      ((if    Is_Const_1 (LHS) then RHS
        elsif Is_Const_1 (RHS) then LHS
-       else  Binop (LHS, RHS, Mul'Access, Mult_Expr, Name)));
+       else  Binop (LHS, RHS, UI_Mul'Access, Mult_Expr)));
 
-   function U_Div (LHS, RHS : BA_Data; Name : String := "") return BA_Data is
+   function U_Div
+     (LHS, RHS : BA_Data; Unused_Name : String := "") return BA_Data
+   is
      ((if   Is_Const_1 (RHS) then LHS
-       else Binop (LHS, RHS, U_Div'Access, Trunc_Div_Expr, Name)));
+       else Binop (LHS, RHS, UI_U_Div'Access, Trunc_Div_Expr)));
 
-   function S_Div (LHS, RHS : BA_Data; Name : String := "") return BA_Data is
+   function S_Div
+     (LHS, RHS : BA_Data; Unused_Name : String := "") return BA_Data
+   is
      ((if   Is_Const_1 (RHS) then LHS
-       else Binop (LHS, RHS, S_Div'Access, Trunc_Div_Expr, Name)));
+       else Binop (LHS, RHS, UI_S_Div'Access, Trunc_Div_Expr)));
 
    function "+" (LHS, RHS : BA_Data) return BA_Data is
      (Add (LHS, RHS));
@@ -817,15 +880,9 @@ package GNATLLVM.Types is
    function Build_Max (V1, V2 : BA_Data; Name : String := "") return BA_Data
      with Inline;
 
-   function Build_And (V1, V2 : BA_Data; Name : String := "") return BA_Data is
-     ((if   Is_Const_0 (V1) or else Is_Const_0 (V2) then Const (0)
-       else Binop (V1, V2, Build_And'Access, Bit_And_Expr, Name)));
+   function Build_And (V1, V2 : BA_Data; Name : String := "") return BA_Data;
 
-   function Truth_Or
-         (V1, V2 : BA_Data; Name : String := "") return BA_Data
-   is
-     ((if   Is_Const_0 (V1) then V2 elsif Is_Const_0 (V2) then V1
-       else Binop (V1, V2, Build_Or'Access, Truth_Or_Expr, Name)));
+   function Truth_Or (V1, V2 : BA_Data; Name : String := "") return BA_Data;
 
    function Build_Select
      (V_If, V_Then, V_Else : BA_Data; Name : String := "") return BA_Data;

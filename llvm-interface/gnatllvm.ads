@@ -20,8 +20,7 @@ with System.Storage_Elements; use System.Storage_Elements;
 
 with stdint_h; use stdint_h;
 
-with Ada.Containers;             use Ada.Containers;
-with Ada.Containers.Hashed_Maps;
+with Ada.Containers; use Ada.Containers;
 with Ada.Unchecked_Conversion;
 with Ada.Unchecked_Deallocation;
 
@@ -166,6 +165,7 @@ package GNATLLVM is
       Maximum_Alignment          : Interfaces.C.unsigned;
       Register_Size              : Interfaces.C.unsigned;
       System_Allocator_Alignment : Interfaces.C.unsigned;
+      Strict_Alignment           : Interfaces.C.unsigned;
    end record
      with Convention => C;
    --  C-compatible record of target-specific C type information. Members are
@@ -214,6 +214,7 @@ package GNATLLVM is
    procedure Discard (BB : Basic_Block_T) is null;
    procedure Discard (B  : Boolean)       is null;
    procedure Discard (D  : Dbg_Record_T)  is null;
+   procedure Discard (M  : Metadata_T)    is null;
 
    function Is_Type_Or_Void (E : Entity_Id) return Boolean is
      (Ekind (E) in Void_Or_Type_Kind)
@@ -229,12 +230,12 @@ package GNATLLVM is
    Array_Types_High_Bound : constant := 199_999_999;
    type Array_Types_Id is range
      Array_Types_Low_Bound .. Array_Types_High_Bound;
-   Empty_Array_Types_Id   : constant Array_Types_Id := Array_Types_High_Bound;
+   No_Array_Types_Id      : constant Array_Types_Id := Array_Types_High_Bound;
 
    function No      (ATs : Array_Types_Id) return Boolean is
-     (ATs = Empty_Array_Types_Id);
+     (ATs = No_Array_Types_Id);
    function Present (ATs : Array_Types_Id) return Boolean is
-     (ATs /= Empty_Array_Types_Id);
+     (ATs /= No_Array_Types_Id);
 
    --  We have to define GL_Type here so it can be used in GNATLLVM.GLValue,
    --  which GNATLLVM.GLType must reference.
@@ -262,6 +263,10 @@ package GNATLLVM is
    type String_Access is access String;
    procedure Free is new Ada.Unchecked_Deallocation (String, String_Access);
 
+   type Opaque_Target_Info is null record;
+   type Target_Info_T is access all Opaque_Target_Info;
+   --  C++ representation of Clang's target information
+
    IR_Builder         : Builder_T;
    --  The current LLVM Instruction builder
 
@@ -276,6 +281,9 @@ package GNATLLVM is
 
    Target_Machine     : Target_Machine_T;
    --  The LLVM target machine for our module
+
+   Target_Info        : Target_Info_T;
+   --  Clang's information about the target
 
    MD_Builder         : MD_Builder_T;
    --  The current LLVM Metadata builder
@@ -293,8 +301,10 @@ package GNATLLVM is
    --  The module use by Convert_Nonsymbolic_Constant
 
    Size_GL_Type       : GL_Type   := No_GL_Type;
+   Bitsize_GL_Type    : GL_Type   := No_GL_Type;
    Size_T             : Type_T    := No_Type_T;
-   --  Types to use for sizes
+   Bitsize_T          : Type_T    := No_Type_T;
+   --  Types to use for sizes in buyes and in bits
 
    Fat_Pointer_Size   : Nat;
    Thin_Pointer_Size  : Nat;
@@ -341,6 +351,10 @@ package GNATLLVM is
    Max_Valid_Align    : Nat;
    Max_Int_Size       : Nat;
 
+   Max_Aggr_Const_Bytes : constant ULL := 1024;
+   --  Maximum size we support for an aggregate constant being converted
+   --  from one type to another.
+
    --  The actual main source file index. If -gnatDG,
    --  Main_Source_File_Index is wrong.
 
@@ -357,35 +371,14 @@ package GNATLLVM is
    --  means line number information and whether or not to emit full debug
    --  info, which includes information for local variables.
 
+   Dwarf_Version        : uint32_t := 4;
+   --  If emitting debug info, the DWARF version to use.
+
    Do_Stack_Check       : Boolean := False;
    --  If set, check for too-large allocation
 
    Short_Enums          : Boolean := False;
    --  True if we should use the RM_Size, not Esize, for enums
-
-   Tagged_Pointers      : Boolean := False;
-   --  True if we're generating code for an architecture with tagged
-   --  pointers. This implies that we need special handling for values
-   --  representing addresses, such as System.Address.
-
-   --  Define pieces to have maps from one value to another
-
-   function From_Value is
-      new Ada.Unchecked_Conversion (Value_T, System.Address);
-
-   function Hash_Value (V : Value_T) return Hash_Type is
-     (Hash_Type'Mod (To_Integer (From_Value (V)) / (V'Size / 8)))
-     with Pre => Present (V);
-
-   function Hash_BB (BB : Basic_Block_T) return Hash_Type is
-     (Hash_Value (Basic_Block_As_Value (BB)))
-     with Pre => Present (BB);
-
-   package Value_Value_Map_P is new Ada.Containers.Hashed_Maps
-     (Key_Type        => Value_T,
-      Element_Type    => Value_T,
-      Hash            => Hash_Value,
-      Equivalent_Keys => "=");
 
    function Starts_With (Switch, S : String) return Boolean is
      (Switch'Length >= S'Length
@@ -404,6 +397,42 @@ package GNATLLVM is
    subtype Err_Msg_Type is String (1 .. 10000);
    type Ptr_Err_Msg_Type is access all Err_Msg_Type;
    --  Used for LLVM error handling
+
+   --  Set up infrastructure for using GNAT.HTable.Simple_HTable. Note that
+   --  we allow empty values for hashing since some maps (e.g., returns)
+   --  have an entry for no value.
+
+   function From_Value is
+      new Ada.Unchecked_Conversion (Value_T, System.Address);
+
+   function From_Type is
+      new Ada.Unchecked_Conversion (Type_T, System.Address);
+
+   Header_Max : constant := 3079;
+   subtype Header_Num is Integer range 0 .. Header_Max - 1;
+
+   function Hash (N : Node_Or_Entity_Id) return Header_Num is
+     (Header_Num (Integer (N) mod Header_Max))
+     with Pre => Present (N);
+
+   function Hash (V : Value_T) return Header_Num is
+     (Header_Num (To_Integer (From_Value (V)) / (V'Size / 8) mod Header_Max));
+
+   function Hash (T : Type_T) return Header_Num is
+     (Header_Num (To_Integer (From_Type (T)) / (T'Size / 8) mod Header_Max))
+     with Pre => Present (T);
+
+   function Hash (BB : Basic_Block_T) return Header_Num is
+     (Hash (Basic_Block_As_Value (BB)))
+     with Pre => Present (BB);
+
+   function Hash_Value (V : Value_T) return Hash_Type is
+     (Hash_Type'Mod (To_Integer (From_Value (V)) / (V'Size / 8)))
+     with Pre => Present (V);
+
+   function Hash_BB (BB : Basic_Block_T) return Hash_Type is
+     (Hash_Value (Basic_Block_As_Value (BB)))
+     with Pre => Present (BB);
 
    --  For use in child packages:
    pragma Warnings (Off);
