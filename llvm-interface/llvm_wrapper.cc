@@ -2224,6 +2224,15 @@ Get_Features (const char *TargetTriple, const char *Arch, const char *CPU)
   default:
     return nullptr;
 
+  case Triple::x86_64:
+  case Triple::x86:
+    // The Android x86 ABIs guarantee more than the base CPU (see Clang's
+    // x86::getX86TargetFeatures).
+    if (!T.isAndroid())
+      return nullptr;
+    return strdup(T.getArch() == Triple::x86_64 ? "+sse4.2,+popcnt,+cx16"
+                                                 : "+ssse3");
+
   case Triple::wasm32:
   case Triple::wasm64:
     // Advertise the exception-handling target feature when native wasm EH is
@@ -2239,6 +2248,15 @@ Get_Features (const char *TargetTriple, const char *Arch, const char *CPU)
 
     std::vector<StringRef> Features;
 
+    // Like Clang, enable the Cortex-A53 erratum 835769 workaround by default
+    // on Android and OHOS, and on Fuchsia unless the CPU is known not to be
+    // a Cortex-A53; -mno-fix-cortex-a53-835769 still turns it off, since
+    // the features given on the command line come after these.
+    bool Erratum = T.isAndroid() || T.isOHOSFamily()
+      || (T.isOSFuchsia()
+          && (StringRef(CPU) == "generic" || StringRef(CPU) == "cortex-a53"
+              || StringRef(CPU).empty()));
+
     // Clang enables NEON by default, so we do the same.
     Features.push_back("+neon");
 
@@ -2251,7 +2269,7 @@ Get_Features (const char *TargetTriple, const char *Arch, const char *CPU)
       else
         // ??? Clang can also derive the list of features from -mcpu (which only
         // happens if -march isn't specified); we may want to do the same here.
-        return nullptr;
+        return Erratum ? strdup("+fix-cortex-a53-835769") : nullptr;
     }
 
     // The -march option value has the format
@@ -2281,6 +2299,9 @@ Get_Features (const char *TargetTriple, const char *Arch, const char *CPU)
           errs() << "warning: ignoring unsupported feature " << Feature << "\n";
       }
     }
+
+    if (Erratum)
+      Features.push_back("+fix-cortex-a53-835769");
 
     // ??? There is a lot more in Clang's AArch64 feature lookup code that we
     // may want to copy.
@@ -2358,6 +2379,26 @@ void
 Enable_Init_Array (TargetMachine *TM)
 {
   TM->Options.UseInitArray = 1;
+}
+
+// Set the TLS options of TM: 1 to use emulated TLS or TLS descriptors, 0
+// not to, and -1 to follow the target triple, as Clang's driver and llc do.
+// LLVMCreateTargetMachineWithOptions starts from a default TargetOptions,
+// in which both are false whatever the triple.  Emulated TLS is the default
+// for Android before API level 29 (bionic has no ELF TLS there), OpenBSD,
+// Cygwin and OHOS; TLS descriptors are the default for AArch64 (whose
+// backend uses them anyway), Android RISC-V and Fuchsia.  The code
+// generator reads both options when it runs, so setting them after the
+// target machine is created is enough.
+extern "C"
+void
+Set_TLS_Options (TargetMachine *TM, int EmulatedTLS, int TLSDescriptors)
+{
+  const Triple &T = TM->getTargetTriple ();
+  TM->Options.EmulatedTLS
+    = EmulatedTLS < 0 ? T.hasDefaultEmulatedTLS () : EmulatedTLS != 0;
+  TM->Options.EnableTLSDESC
+    = TLSDescriptors < 0 ? T.hasDefaultTLSDESC () : TLSDescriptors != 0;
 }
 
 extern "C"

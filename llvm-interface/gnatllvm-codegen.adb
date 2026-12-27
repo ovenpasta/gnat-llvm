@@ -79,6 +79,11 @@ package body GNATLLVM.Codegen is
 
    Dump_Targets                   : Boolean := False;
 
+   Emulated_TLS                   : Interfaces.C.int := -1;
+   TLS_Descriptors                : Interfaces.C.int := -1;
+   --  Set by -f[no-]emulated-tls and -mtls-dialect=: 1 to use emulated TLS
+   --  or TLS descriptors, 0 not to, -1 for the target triple's default
+
    procedure Process_Switch (S : String);
    --  Process one command-line switch
 
@@ -182,8 +187,8 @@ package body GNATLLVM.Codegen is
          Target_Layout := new String'(Switch_Value (S, "--layout="));
 
       --  -march= and -mcpu= set the architecture and CPU to be used.
-      --  -mtune= does likewise, but only if we haven't already seen one of
-      --  the previous two switches
+      --  -mtune= only selects the CPU to tune for, as in GCC and Clang, so
+      --  it doesn't change the instruction set.
 
       elsif Starts_With (S, "-march=") then
          To_Free       := Arch;
@@ -192,10 +197,8 @@ package body GNATLLVM.Codegen is
          To_Free       := CPU;
          CPU           := new String'(Switch_Value (S, "-mcpu="));
       elsif Starts_With (S, "-mtune=") then
-         if CPU.all = "generic" and then Arch = null then
-            To_Free    := CPU;
-            CPU        := new String'(Switch_Value (S, "-march="));
-         end if;
+         To_Free       := Tune_CPU;
+         Tune_CPU      := new String'(Switch_Value (S, "-mtune="));
 
       --  -mabi= tells the code generator which ABI to use on some
       --  platforms
@@ -204,6 +207,22 @@ package body GNATLLVM.Codegen is
          To_Free         := ABI;
          ABI             := new String'(Switch_Value (S, "-mabi="));
          Tagged_Pointers := ABI.all = "purecap";
+
+      --  Thread-local storage model, as in Clang: -femulated-tls and
+      --  -fno-emulated-tls override the triple's default, and
+      --  -mtls-dialect= selects TLS descriptors (desc, gnu2) or the
+      --  traditional general-dynamic sequence (trad, gnu).
+
+      elsif S = "-femulated-tls" then
+         Emulated_TLS := 1;
+      elsif S = "-fno-emulated-tls" then
+         Emulated_TLS := 0;
+      elsif S in "-mtls-dialect=desc" | "-mtls-dialect=gnu2" then
+         TLS_Descriptors := 1;
+      elsif S in "-mtls-dialect=trad" | "-mtls-dialect=gnu" then
+         TLS_Descriptors := 0;
+      elsif Starts_With (S, "-mtls-dialect=") then
+         Early_Error ("unsupported value for -mtls-dialect: " & S);
 
       elsif S = "-mdso-preemptable" then
          DSO_Preemptable := True;
@@ -723,7 +742,9 @@ package body GNATLLVM.Codegen is
       begin
          if Arch_Features /= "" then
             New_Features :=
-              new String'(Arch_Features & "," & Features.all);
+              new String'(Arch_Features
+                          & (if Features.all = "" then "" else ",")
+                          & Features.all);
             Free (Features);
             Features := New_Features;
          end if;
@@ -746,6 +767,7 @@ package body GNATLLVM.Codegen is
            Options    => TM_Options);
 
       Dispose_Target_Machine_Options (TM_Options);
+      Set_TLS_Options (Target_Machine, Emulated_TLS, TLS_Descriptors);
 
       --  When native wasm EH is enabled, rebuild the target machine with the
       --  Wasm exception model so the codegen pipeline schedules WasmEHPrepare.

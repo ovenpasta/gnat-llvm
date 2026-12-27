@@ -79,7 +79,12 @@ LLVMTargetMachineRef LLVMCreateTargetMachineWithABI(LLVMTargetRef T,
 
   TargetOptions opt;
   opt.MCOptions.ABIName = ABI;
-  return wrap(unwrap(T)->createTargetMachine(Triple, CPU, Features, opt, RM, CM,
+  // As in Set_TLS_Options (llvm_wrapper.cc): follow the triple's TLS
+  // defaults, as Clang and llc do.
+  llvm::Triple TT(Triple);
+  opt.EmulatedTLS = TT.hasDefaultEmulatedTLS();
+  opt.EnableTLSDESC = TT.hasDefaultTLSDESC();
+  return wrap(unwrap(T)->createTargetMachine(TT, CPU, Features, opt, RM, CM,
                                              OL, JIT));
 }
 

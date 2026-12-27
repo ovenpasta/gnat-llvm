@@ -648,6 +648,15 @@ package GNATLLVM.Wrapper is
    --  stand-alone library initializers) into .init_array instead of the
    --  default .ctors.
 
+   procedure Set_TLS_Options
+     (Target_Machine  : Target_Machine_T;
+      Emulated_TLS    : Interfaces.C.int;
+      TLS_Descriptors : Interfaces.C.int)
+      with Import, Convention => C, External_Name => "Set_TLS_Options";
+   --  Select emulated TLS and TLS descriptors: 1 to use them, 0 not to, or
+   --  -1 to do as the target triple does by default, as Clang does (e.g.
+   --  emulated TLS for Android before API level 29).
+
    procedure Create_And_Insert_Label
      (Builder         : DI_Builder_T;
       Scope           : Metadata_T;

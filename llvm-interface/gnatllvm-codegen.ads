@@ -44,6 +44,9 @@ package GNATLLVM.Codegen is
    CPU             : String_Access  := null;
    --  Name of the specific CPU for this compilation.
 
+   Tune_CPU        : String_Access  := null;
+   --  Name of the CPU to tune for (-mtune=), if any
+
    ABI             : String_Access := new String'("");
    --  Name of the ABI to use during code generation.
 

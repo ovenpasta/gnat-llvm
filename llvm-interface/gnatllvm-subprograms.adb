@@ -2890,6 +2890,10 @@ package body GNATLLVM.Subprograms is
             Add_Named_Attribute (LLVM_Func, "target-cpu", CPU.all);
          end if;
 
+         if Tune_CPU /= null then
+            Add_Named_Attribute (LLVM_Func, "tune-cpu", Tune_CPU.all);
+         end if;
+
          if Features.all /= "" then
             Add_Named_Attribute (LLVM_Func, "target-features", Features.all);
          end if;
