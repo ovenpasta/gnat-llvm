@@ -1,0 +1,75 @@
+diff --git a/gcc/ada/libgnarl/s-tassta.adb b/gcc/ada/libgnarl/s-tassta.adb
+index 79c5a1bc2..fff791c19 100644
+--- a/gcc/ada/libgnarl/s-tassta.adb
++++ b/gcc/ada/libgnarl/s-tassta.adb
+@@ -544,12 +544,25 @@ package body System.Tasking.Stages is
+ 
+       P := Self_ID;
+ 
+-      if P.Master_Of_Task <= Independent_Task_Level then
++      if P.Master_Of_Task in Environment_Task_Level .. Independent_Task_Level
++      then
+          P := Environment_Task;
+       else
+          while P /= null and then P.Master_Of_Task >= Master loop
+             P := P.Common.Parent;
+          end loop;
++
++         --  A foreign thread is the parent of the tasks declared in the
++         --  subprograms that it calls, which wait for them, but it is no
++         --  master of library-level tasks, whether it creates them itself or
++         --  one of its dependents does.
++
++         if P /= null
++           and then P.Master_Of_Task = Foreign_Task_Level
++           and then Master <= Library_Task_Level
++         then
++            P := Environment_Task;
++         end if;
+       end if;
+ 
+       Initialization.Defer_Abort_Nestable (Self_ID);
+@@ -600,19 +613,7 @@ package body System.Tasking.Stages is
+          raise Storage_Error with "Failed to initialize task";
+       end if;
+ 
+-      if Master = Foreign_Task_Level + 2 then
+-
+-         --  This should not happen, except when a foreign task creates non
+-         --  library-level Ada tasks. In this case, we pretend the master is
+-         --  a regular library level task, otherwise the run-time will get
+-         --  confused when waiting for these tasks to terminate.
+-
+-         T.Master_Of_Task := Library_Task_Level;
+-
+-      else
+-         T.Master_Of_Task := Master;
+-      end if;
+-
++      T.Master_Of_Task := Master;
+       T.Master_Within := T.Master_Of_Task + 1;
+ 
+       for L in T.Entry_Calls'Range loop
+diff --git a/gcc/ada/libgnarl/s-tporft.adb b/gcc/ada/libgnarl/s-tporft.adb
+index 353799539..8883aba45 100644
+--- a/gcc/ada/libgnarl/s-tporft.adb
++++ b/gcc/ada/libgnarl/s-tporft.adb
+@@ -72,7 +72,9 @@ begin
+    pragma Assert (Succeeded);
+ 
+    Self_Id.Master_Of_Task := 0;
+-   Self_Id.Master_Within := Self_Id.Master_Of_Task + 1;
++   Self_Id.Master_Within := Library_Task_Level;
++   --  So that the masters in the subprograms that this thread calls are above
++   --  the library level, and their tasks can be told from library-level ones
+ 
+    for L in Self_Id.Entry_Calls'Range loop
+       Self_Id.Entry_Calls (L).Self := Self_Id;
+@@ -81,6 +83,7 @@ begin
+ 
+    Self_Id.Common.State := Runnable;
+    Self_Id.Awake_Count := 1;
++   Self_Id.Alive_Count := 1;
+ 
+    Self_Id.Common.Task_Image (1 .. 14) := "foreign thread";
+    Self_Id.Common.Task_Image_Len := 14;

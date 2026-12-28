@@ -1,0 +1,36 @@
+--  libadajni.so: the Ada runtime and the native methods in one library, for
+--  System.loadLibrary ("adajni"). Build it for each ABI:
+--
+--    gprbuild -Padajni.gpr --config=<Android runtime>/android.cgpr \
+--      -XANDROID_ABI=arm64-v8a -XBUILD_DIR=<directory>
+
+with "../lib/gnat_android.gpr";
+
+library project AdaJNI is
+   for Languages use ("Ada");
+   for Source_Dirs use ("ada");
+   for Object_Dir use GNAT_Android.Build & "/" & GNAT_Android.ABI
+                      & "/adajni/obj";
+   for Library_Dir use GNAT_Android.Build & "/" & GNAT_Android.ABI
+                       & "/adajni/lib";
+   for Create_Missing_Dirs use "True";
+
+   for Library_Name use "adajni";
+   for Library_Kind use "relocatable";
+   for Library_Standalone use "encapsulated";
+   for Library_Interface use ("JNI", "Native_Methods");
+   for Library_Symbol_File use "exports.txt";
+   --  All that others can see: JNI_OnLoad and the native methods
+
+   --  JNI_OnLoad does it, see Android_App
+   for Library_Auto_Init use "False";
+
+   for Library_Options use
+     ("-Wl,-soname,libadajni.so",
+      "-Wl,-z,max-page-size=16384",
+      "-Wl,-z,nodelete",           --  The signal handlers stay
+      "-Wl,--no-undefined",
+      "-llog");
+
+   package Compiler renames GNAT_Android.Compiler;
+end AdaJNI;

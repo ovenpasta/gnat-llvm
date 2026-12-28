@@ -1,0 +1,40 @@
+--  libadanative.so: the Ada runtime, the app and android_native_app_glue in
+--  one library, which android.app.NativeActivity loads (the lib_name in
+--  AndroidManifest.xml). Build it as jni/adajni.gpr, with the NDK's directory
+--  in ANDROID_NDK as well.
+
+with "../lib/gnat_android.gpr";
+
+library project AdaNative is
+   for Languages use ("Ada", "C");
+   for Source_Dirs use
+     ("ada", external ("ANDROID_NDK") & "/sources/android/native_app_glue");
+   for Object_Dir use GNAT_Android.Build & "/" & GNAT_Android.ABI
+                      & "/adanative/obj";
+   for Library_Dir use GNAT_Android.Build & "/" & GNAT_Android.ABI
+                       & "/adanative/lib";
+   for Create_Missing_Dirs use "True";
+
+   for Library_Name use "adanative";
+   for Library_Kind use "relocatable";
+   for Library_Standalone use "encapsulated";
+   for Library_Interface use ("Native_App", "App_Main");
+   for Library_Symbol_File use "exports.txt";
+   --  All that others can see: ANativeActivity_onCreate, which is in the glue
+
+   --  android_main does it, see Android_App
+   for Library_Auto_Init use "False";
+
+   for Library_Options use
+     ("-Wl,-soname,libadanative.so",
+      "-Wl,-z,max-page-size=16384",
+      "-Wl,-z,nodelete",           --  The signal handlers stay
+      "-Wl,--no-undefined",
+      "-llog", "-landroid");
+
+   package Compiler is
+      for Default_Switches ("Ada") use
+        GNAT_Android.Compiler'Default_Switches ("Ada");
+      for Default_Switches ("C") use ("-O2", "-g");
+   end Compiler;
+end AdaNative;

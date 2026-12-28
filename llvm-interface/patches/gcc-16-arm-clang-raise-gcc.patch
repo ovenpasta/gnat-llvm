@@ -1,5 +1,5 @@
 diff --git a/gcc/ada/raise-gcc.c b/gcc/ada/raise-gcc.c
-index 4bb5c17..610945e 100644
+index 4bb5c17..f0edaf7 100644
 --- a/gcc/ada/raise-gcc.c
 +++ b/gcc/ada/raise-gcc.c
 @@ -122,6 +122,20 @@
@@ -74,7 +74,21 @@ index 4bb5c17..610945e 100644
      && (defined (IN_RTS) || GCC_VERSION > 9000)
  #define TARGET_ATTRIBUTE __attribute__((target ("general-regs-only")))
  #else
-@@ -1633,7 +1661,14 @@ PERSONALITY_FUNCTION (_Unwind_State state,
+@@ -1500,6 +1528,13 @@ personality_body (_Unwind_Action uw_phases,
+ 	     whether the handler frame was reached.  */
+ 	  uw_exception->barrier_cache.sp
+ 	    = _Unwind_GetGR (uw_context, UNWIND_STACK_REG);
++#ifdef __clang__
++	  /* LLVM's libunwind has a test of its own: it aborts if a frame with
++	     this SP has no handler in phase 2.  But that may be the frame of
++	     a function without a call, where a signal raised the exception and
++	     which has the SP of its caller.  Give it an SP that none has.  */
++	  uw_exception->barrier_cache.sp |= 1;
++#endif
+ #endif
+ 
+ #ifndef CERT
+@@ -1633,7 +1668,14 @@ PERSONALITY_FUNCTION (_Unwind_State state,
  _Unwind_Reason_Code
  __gnat_cleanupunwind_handler (int version ATTRIBUTE_UNUSED,
  			      _Unwind_Action phases,

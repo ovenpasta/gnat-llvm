@@ -42,7 +42,9 @@ configuration project Default is
    --  No Run_Path_Option: gprbuild would put this host's runtime and
    --  object directories in the executables' RUNPATH. On Android, shared
    --  libraries come from the app's library directory (or LD_LIBRARY_PATH)
-   for Library_Encapsulated_Options use ("-shared", "-static-libgcc");
+   --  Instead of the above, for Library_Standalone "encapsulated"
+   for Library_Encapsulated_Options use
+     ("-shared", "--target=@TRIPLE@", "-static-libgcc");
    for Library_Partial_Linker use
      ("@GNAT_LLVM_BIN@/llvm-gcc", "--target=@TRIPLE@", "-nostdlib", "-r",
       "-o");

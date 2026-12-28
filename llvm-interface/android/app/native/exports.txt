@@ -1,0 +1,1 @@
+ANativeActivity_onCreate

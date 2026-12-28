@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.example.gnatllvm.jni"
+    android:versionCode="1"
+    android:versionName="1.0">
+  <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+  <!-- extractNativeLibs="false": the libraries are used from the APK, where
+       they are not compressed, and aligned -->
+  <application
+      android:label="Ada JNI"
+      android:allowBackup="false"
+      android:extractNativeLibs="false">
+    <activity android:name=".MainActivity" android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+  <!-- Only for run.sh -->
+  <instrumentation
+      android:name=".SelfTest"
+      android:targetPackage="org.example.gnatllvm.jni" />
+</manifest>

@@ -1,0 +1,43 @@
+diff --git a/gcc/ada/init.c b/gcc/ada/init.c
+index 4b619f3..9abd0ab 100644
+--- a/gcc/ada/init.c
++++ b/gcc/ada/init.c
+@@ -2954,7 +2954,8 @@ __gnat_install_handler (void)
+   act.sa_flags = SA_NODEFER | SA_RESTART | SA_SIGINFO;
+   sigemptyset (&act.sa_mask);
+ 
+-  sigaction (SIGABRT, &act, NULL);
++  /* Not SIGABRT: Android's handler makes a crash report when C code calls
++     abort.  */
+   sigaction (SIGFPE,  &act, NULL);
+   sigaction (SIGILL,  &act, NULL);
+   sigaction (SIGBUS,  &act, NULL);
+diff --git a/gcc/ada/libgnarl/s-osinte__android.ads b/gcc/ada/libgnarl/s-osinte__android.ads
+index add654d..3a5ced2 100644
+--- a/gcc/ada/libgnarl/s-osinte__android.ads
++++ b/gcc/ada/libgnarl/s-osinte__android.ads
+@@ -120,9 +120,11 @@ package System.OS_Interface is
+    SIGUNUSED  : constant := System.Linux.SIGUNUSED;
+    SIGSTKFLT  : constant := System.Linux.SIGSTKFLT;
+ 
+-   SIGADAABORT : constant := SIGABRT;
+-   --  Change this to use another signal for task abort. SIGTERM might be a
+-   --  good one.
++   SIGADAABORT : constant := SIGUSR2;
++   --  Not SIGABRT: C libraries call abort for fatal errors, and Android's
++   --  handler for it makes a crash report. Nor SIGTERM, as the handler of this
++   --  signal ignores it, and kill would have no effect. Android doesn't use
++   --  SIGUSR2.
+ 
+    type Signal_Set is array (Natural range <>) of Signal;
+ 
+@@ -133,6 +135,9 @@ package System.OS_Interface is
+ 
+       SIGBUS,
+ 
++      SIGABRT,
++      --  To let abort end the program, with a crash report
++
+       SIGTTIN, SIGTTOU, SIGTSTP,
+       --  Keep these three signals unmasked so that background processes and IO
+       --  behaves as normal "C" applications

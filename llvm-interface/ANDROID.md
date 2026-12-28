@@ -1,13 +1,13 @@
 # Android Target: Investigation and Plan
 
-Status: **Phases 1 to 3 done** for arm64-v8a (December 2026): `make android`
+Status: **Phases 1 to 4 done** for arm64-v8a (December 2026): `make android`
 builds a full runtime, Ada programs using it, tasking and signal-raised
-exceptions included, run on a device, and all of ACATS has the same results
-there as natively on x86_64.
+exceptions included, run on a device, all of ACATS has the same results
+there as natively on x86_64, and Ada works in apps, called from Java or as a
+NativeActivity. To use it in an app, see "Phase 4 status".
 (As everywhere with GNAT-LLVM, an exception raised from a signal is only
 caught by a handler in a calling subprogram: see "Phase 2 status".) See
-"Phase 1 status", "Phase 2 status", "Phase 3 status" and "Test environment"
-below.
+"Phase 1 status" to "Phase 4 status" and "Test environment" below.
 
 This document records what it takes to make GNAT-LLVM produce Ada code that
 runs on Android, what already exists, and a phased plan to get there. It also
@@ -25,10 +25,10 @@ commercial product) for comparison.
 - LLVM already handles the Android target (code generation, PIE, TLS
   defaults), and the NDK's clang supplies bionic, the unwinder and the linker.
 - What was missing was mostly **build glue in this repository** (done in
-  Phases 2 and 3, with a few small runtime patches and code generation fixes)
-  and an on-device test loop (`android/run.sh`, and ACATS). Still missing:
-  the **app-integration story** (JNI or NativeActivity, packaging into an
-  APK). The TLS defaults (gap 6) are fixed.
+  Phases 2 and 3, with a few small runtime patches and code generation fixes),
+  an on-device test loop (`android/run.sh`, and ACATS), and the
+  **app-integration story** (`android/app/`). The TLS defaults (gap 6) are
+  fixed.
 - No ready-made open-source Ada toolchain for Android exists today. The
   community efforts (GNATDroid/GNAT-AUX, the `ids1024/ada-android` Docker
   image, the `gcc_termux` GNAT packages) are all 5 or more years old. AdaCore
@@ -120,7 +120,8 @@ the wrong OS interface.
 
 Gaps 1 to 5 are closed by Phase 2; several turned out different from the
 above, and Phase 2 found more (signal-raised exceptions, copy relocations,
-the link helper): see "Phase 2 status". Gap 8 is closed by Phase 3.
+the link helper): see "Phase 2 status". Gap 8 is closed by Phase 3, and
+gap 9 by Phase 4.
 
 ## Plan
 
@@ -638,6 +639,168 @@ linked in, so it depends only on bionic.
 **Done when:** both examples build into APKs that install and run, and an
 unhandled Ada exception shows up in `adb logcat`.
 
+#### Phase 4 status
+
+Done, for arm64-v8a and armeabi-v7a, on the OnePlus 7T. **The "done when" is
+met**: both APKs install and run, and `adb logcat` shows
+
+    F GnatLLVM: unhandled Ada exception: raised PROGRAM_ERROR : unhandled on purpose
+
+followed by Android's crash report, with that text as its abort message and a
+backtrace that starts where the exception was raised. (On armeabi-v7a this
+doesn't hold for an exception that gets to Java: see "Rules" below.)
+
+`android/app/` has:
+
+| Directory | Contents |
+|-----------|----------|
+| `lib/` | `gnat_android.gpr`, to be with'ed by the project of an app: `Android_App` starts the Ada runtime in an app's process, `Android_Log` writes to logcat |
+| `jni/` | `org.example.gnatllvm.jni`: Java that calls Ada, with strings, arrays, tasks and exceptions, and a self-test. `ada/jni.ads` is a small JNI binding |
+| `native/` | `org.example.gnatllvm.activity`: a NativeActivity without Java. Ada has the main loop, and draws a square where the screen is touched |
+| `run.sh` | Builds both APKs with `aapt2`, `javac`, `d8`, `zipalign` and `apksigner`, and tests them on a device |
+
+**Using it.** An app has one library with all its Ada code and the runtime, a
+stand-alone one of the kind "encapsulated". `jni/adajni.gpr` and
+`native/adanative.gpr` are the templates:
+
+    gprbuild --config=$RTS/android.cgpr -Pjni/adajni.gpr \
+      -XANDROID_ABI=arm64-v8a -XBUILD_DIR=/tmp/build
+
+The result needs only `libc.so`, `libdl.so`, `liblog.so` (and
+`libandroid.so`), has 16 KB aligned `LOAD` segments, and exports only what
+`Library_Symbol_File` lists. Stripped, `libadajni.so` has 324 KB for
+arm64-v8a. The APKs, with both ABIs, have 0.6 and 1.0 MB. The start in a JNI
+library, all in Ada:
+
+    procedure Elaborate
+    with Import, Convention => C, External_Name => "adajniinit";
+
+    function On_Load (VM, Reserved : System.Address) return JNI.Int is
+    begin                                          --  exported as JNI_OnLoad
+       Android_App.Initialize (Elaborate'Access);
+       Android_Log.Log_Unhandled_Exceptions ("MyApp");
+       Android_Log.Redirect_Standard_Output ("MyApp");    --  if wanted
+       return JNI.Version_1_6;
+    end On_Load;
+
+With Android Studio, build the library as above, copy it (stripped) to
+`app/src/main/jniLibs/<ABI>/`, and Gradle packages it. If C++ code of the
+app links with it, export its symbols too and add this to `CMakeLists.txt`.
+**Both are untested**:
+
+    # build.gradle.kts, in android { defaultConfig { ... } }
+    minSdk = 29
+    ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+
+    # CMakeLists.txt
+    add_library(adajni SHARED IMPORTED)
+    set_target_properties(adajni PROPERTIES IMPORTED_LOCATION
+      ${CMAKE_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libadajni.so)
+    target_link_libraries(mycode adajni)
+
+**Rules** for the Ada code of an app:
+
+- **Elaborate explicitly**, from `JNI_OnLoad` or `android_main`, not with
+  `Library_Auto_Init`. Automatic elaboration runs inside `dlopen`, which holds
+  the dynamic linker's lock, and the unwinder needs that lock: a library-level
+  task that raises an exception while it is activated, even if it handles it,
+  waits for `dlopen`, which waits for the task (tested: it hangs). Library-level
+  tasks work with explicit elaboration.
+- **No finalization.** Android ends processes without notice. A process may
+  have several activities in turn, and the library can only be elaborated once,
+  so `<library>final` is not for the end of an activity. The libraries are
+  linked with `-z nodelete`, as signal handlers point into them.
+- **No exception may leave a native method.** Each one handles `others` and
+  has `JNI.Throw` make a Java exception of it. Otherwise the process ends as
+  above on arm64-v8a, and **hangs on armeabi-v7a**: ART's 32-bit JNI stub has no
+  unwind directives, and LLVM's libunwind takes it for its own caller forever.
+- **`android_main` must not end early**, as the user interface waits for its
+  thread: after an exception, it goes on with the events until the activity is
+  destroyed. A new activity may start before the last one has ended, so its
+  state isn't in global variables.
+- A signal-raised exception still needs its handler in a caller, as everywhere
+  with GNAT-LLVM.
+
+**Signals.** `Android_App.Initialize` exists for these:
+
+- `SIGSEGV`, ART's own: libsigchain gives ART the first look, whoever installs
+  a handler later. `NullPointerException` from compiled code and
+  `StackOverflowError` keep working, on the main thread and others, with
+  GNAT's handlers installed. ART waits for `SIGQUIT` and `SIGUSR1` in a thread
+  of its own, and they stay blocked in all others, Ada tasks included.
+- **Crash reports**: with plain elaboration, there are none any more for
+  `SIGSEGV`, `SIGBUS`, `SIGFPE` and `SIGILL` (tested), not even in code that
+  isn't Ada: GNAT handles these signals of every thread, and ends the process
+  with its message on the lost standard error. `Initialize` puts a handler in
+  front that gives GNAT the signals from the code of its own library, and all
+  others to the handler from before, that is, to debuggerd. On arm64-v8a, a
+  fault in a C function called by the library, such as `memcpy`, is Ada's as
+  well; on armeabi-v7a bionic's `memcpy` has wrong unwind tables, and it is a
+  crash.
+- `SIGABRT`: the runtime used it to interrupt aborted tasks (`SIGADAABORT`),
+  and without tasking raised `Program_Error` for it, so `abort`, which many
+  system libraries call for fatal errors, gave no crash report either. The
+  runtime now leaves it alone, in any program, and uses `SIGUSR2`, for which
+  apps have no handler (`patches/gcc-16-android-abort-signal.patch`).
+  `SIGUSR2` is then reserved in `Ada.Interrupts`, and `kill -USR2` has no effect
+  on an Ada program with tasks.
+- `Ada.Interrupts` handlers can be attached and detached in an app, but are of
+  little use: they need all threads to block the signal, and Java's don't.
+
+**Threads that Ada didn't create** (Java's, or `android_main`'s) are registered
+with the runtime at their first call, and can use tasks, exceptions, protected
+objects and the secondary stack. `Android_App` always brings in the tasking
+runtime, since the one without is not safe with several threads. A registered
+thread's data is not freed when it ends, unless it called
+`Android_App.Release_Thread_At_Exit`.
+
+**logcat.** `Android_Log` is a library and not a change of the runtime: the
+same runtime also serves command-line programs, whose output belongs on the
+terminal, only the app knows its tag, and all it needs has hooks
+(`GNAT.Exception_Actions`, `Ada.Task_Termination`). It acts before the
+last-chance handler, which finalizes the library first, and could wait there
+for tasks. Tasks that end with an unhandled exception, silently in Ada, are
+logged and the others go on. Standard output and error go through a pipe and a
+task that reads it.
+
+Found and fixed:
+
+- **Tasks were not waited for in foreign threads.** A task declared in a
+  subprogram that a Java thread called was still running when the subprogram
+  returned, and used its variables after they were gone. This is a bug of
+  GNAT on all targets (the native GCC 16 has it too): the runtime makes such
+  a task depend on the environment task.
+  `patches/gcc-16-foreign-thread-tasks.patch`, an upstream candidate, tested
+  by `testsuite/foreign-threads/run.sh`. As a consequence, an Ada main program
+  that ends no longer waits for such tasks of a thread that is still running.
+- **armeabi-v7a: a signal in a function without a stack frame** aborted the
+  process (`libunwind: during phase1 personality function said it would stop
+  here`), as that function has the stack pointer of its caller, where the
+  handler is. Fixed in `patches/gcc-16-arm-clang-raise-gcc.patch`.
+- `android.cgpr` left `--target` out when it linked an encapsulated library,
+  and the host's linker was used.
+
+**Tests.** `android/app/run.sh` checks the libraries (needed libraries,
+alignment, exported symbols), installs each APK for each ABI, reads the results
+from the log, and uninstalls it, also when it fails:
+
+    ADB="/mnt/c/Android/platform-tools/adb.exe -s SERIAL" \
+      llvm-interface/android/app/run.sh
+
+It checks, on the OnePlus 7T and for both ABIs, the self-test of `jni/` (45
+checks for arm64-v8a and 43 for armeabi-v7a), the crash reports for an unhandled
+exception, `abort` and a fault outside Ada, and three activities in turn in one
+process, the second with an exception in its main loop. It takes about 2
+minutes.
+
+The self-test of `jni/` is an `Instrumentation`: it needs no screen, and Android
+doesn't freeze its process, as it does with an app started behind a locked
+screen. The NativeActivity needs the device unlocked, and is SKIPPED otherwise.
+`android/run.sh` doesn't include this test, as it installs apps.
+
+Known limits: an exception takes about 0.2 ms on arm64-v8a in an app (the
+unwinder goes through all the libraries of the process, under a lock).
+
 ### Phase 5: More ABIs, CI and packaging (L)
 
 - **x86_64-linux-android**: write a new `Makefile.rtl` section (local patch
@@ -671,6 +834,21 @@ under `~/android/`:
   transitional package, and `qemu-user` ships static-pie binaries, so
   `apt-get download qemu-user && dpkg -x qemu-user_*.deb ~/android/qemu`
   is enough: `~/android/qemu/usr/bin/qemu-aarch64` (10.0.13).
+
+For the apps of Phase 4, also:
+
+- **Temurin JDK 17** in `~/android/jdk17`, from Adoptium's Debian repository
+  (`https://packages.adoptium.net/artifactory/deb`, SHA-256 in its `Packages`),
+  unpacked with `dpkg -x`. Its `lib/security/cacerts` is a link to a file that
+  another package makes, and `sdkmanager` can't connect without it: make it
+  from the system's certificates with `keytool`, as `-storetype JKS`. The
+  tarball from <https://adoptium.net> has it.
+- **Android SDK** in `~/android/sdk`: command-line tools 19.0
+  (`commandlinetools-linux-13114758_latest.zip`, SHA-1
+  `5fdcc763663eefb86a5b8879697aa6088b041e70` in the repository's
+  `repository2-3.xml`) in `cmdline-tools/latest`, and then
+  `sdkmanager "build-tools;35.0.1" "platforms;android-35"`, which asks to
+  accept the licence.
 
 The compiler was rebuilt with the Alire GNAT and gprbuild and the Debian
 LLVM 21 (about 45 s; no `CLANG_LINK_LIB` or `LD_LIBRARY_PATH` needed):
@@ -839,8 +1017,8 @@ guide supplement. Both are in the Assurance/Enterprise editions only.
 - Should `make android` also build an API 21 runtime (emulated TLS)?
 - Upstream the x86_64 Android `Makefile.rtl` section to GCC, or carry it
   locally?
-- Should `Ada.Text_IO` standard output go to logcat by default in a separate
-  "app" runtime variant, or only on request?
+- Settled in Phase 4: `Ada.Text_IO` standard output goes to logcat only on
+  request (`Android_Log`), not by default in a runtime for apps.
 
 ## References
 
