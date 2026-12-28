@@ -1,3 +1,5 @@
+--  SPDX-License-Identifier: Apache-2.0
+
 --  The native methods of the Java class org.example.gnatllvm.jni.Ada
 
 with JNI;

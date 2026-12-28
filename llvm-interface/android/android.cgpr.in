@@ -3,67 +3,76 @@
 --  gprconfig can't make it: its knowledge base has no GNAT_LLVM compiler for
 --  *-linux-android, and no archiver either but the GCC-named one.
 --
---  Ada:     llvm-gcc --target=@TRIPLE@ --RTS=<this runtime>
---  C:       the NDK clang --target=@TRIPLE@
+--  Ada:     llvm-gcc --target=<triple> --RTS=<this runtime>
+--  C:       the NDK clang --target=<triple>
 --  Archive: the NDK llvm-ar and llvm-ranlib
---  Link:    llvm-gcc --target=@TRIPLE@, which runs the NDK clang through
---           libexec/gnat-llvm/@TARGET@/bin/llvm-helper
+--  Link:    llvm-gcc --target=<triple>, which runs the NDK clang
 --
 --  Use it as: gprbuild --config=<this file> -P<project>
---  The API level here is the runtime's minimum. For a higher one, add
---  --target=<arch>-linux-android<API> after -largs.
+--  with gprbuild on the PATH, and the NDK's directory in the environment
+--  variable ANDROID_NDK. The tools of both are found through the scripts in
+--  libexec/gnat-llvm/@TARGET@/bin, and all of GNAT-LLVM relative to this file,
+--  so it can be moved with the rest.
+--  The API level is the runtime's minimum. ANDROID_API, in the environment or
+--  with -X, chooses a higher one.
 
 configuration project Default is
+   API    := external ("ANDROID_API", "@API@");
+   Triple := "@TARGET@" & API;
+   RTS    := Default'Project_Dir;
+   Bin    := RTS & "../../../../bin/";
+   Tools  := RTS & "../../../../libexec/gnat-llvm/@TARGET@/bin/";
+
    for Target use "@TARGET@";
    for Canonical_Target use "@TARGET@";
    for Default_Language use "Ada";
    for Toolchain_Version ("Ada") use "GNAT @GNAT_VERSION@";
-   for Runtime_Dir ("Ada") use "@RTS@/";
-   for Runtime_Library_Dir ("Ada") use "@RTS@/adalib/";
-   for Runtime_Source_Dirs ("Ada") use ("@RTS@/adainclude/");
+   for Runtime_Dir ("Ada") use RTS;
+   for Runtime_Library_Dir ("Ada") use RTS & "adalib/";
+   for Runtime_Source_Dirs ("Ada") use (RTS & "adainclude/");
 
-   for Object_Lister use ("@NDK_BIN@/llvm-nm", "-g");
+   for Object_Lister use (Tools & "llvm-nm", "-g");
    for Object_Lister_Matcher use " [TDRB] (.*)";
-   for Archive_Builder use ("@NDK_BIN@/llvm-ar", "cr");
+   for Archive_Builder use (Tools & "llvm-ar", "cr");
    for Archive_Builder_Append_Option use ("q");
-   for Archive_Indexer use ("@NDK_BIN@/llvm-ranlib");
+   for Archive_Indexer use (Tools & "llvm-ranlib");
    for Archive_Suffix use ".a";
    for Symbolic_Link_Supported use "true";
    for Library_Major_Minor_Id_Supported use "true";
-   for Library_Builder use "@GPRLIB@";
+   for Library_Builder use Tools & "gprlib";
    for Library_Support use "full";
    for Library_Encapsulated_Supported use "true";
    for Library_Auto_Init_Supported use "true";
    for Shared_Library_Prefix use "lib";
    for Shared_Library_Suffix use ".so";
    for Shared_Library_Minimum_Switches use
-     ("-shared", "--target=@TRIPLE@");
+     ("-shared", "--target=" & Triple);
    for Library_Version_Switches use ("-Wl,-soname,");
    --  No Run_Path_Option: gprbuild would put this host's runtime and
    --  object directories in the executables' RUNPATH. On Android, shared
    --  libraries come from the app's library directory (or LD_LIBRARY_PATH)
    --  Instead of the above, for Library_Standalone "encapsulated"
    for Library_Encapsulated_Options use
-     ("-shared", "--target=@TRIPLE@", "-static-libgcc");
+     ("-shared", "--target=" & Triple, "-static-libgcc");
    for Library_Partial_Linker use
-     ("@GNAT_LLVM_BIN@/llvm-gcc", "--target=@TRIPLE@", "-nostdlib", "-r",
+     (Bin & "llvm-gcc", "--target=" & Triple, "-nostdlib", "-r",
       "-o");
 
    package Compiler is
-      for Driver ("C") use "@NDK_BIN@/clang";
+      for Driver ("C") use Tools & "llvm-helper";
       for Leading_Required_Switches ("C") use
-        ("-c", "-x", "c", "--target=@TRIPLE@")
+        ("-c", "-x", "c", "--target=" & Triple)
         & Compiler'Leading_Required_Switches ("C");
       for Max_Command_Line_Length use "8192";
       for Response_File_Format ("C") use "GCC_GNU";
       for Dependency_Switches ("C") use ("-MMD", "-MF", "");
       for PIC_Option ("C") use ("-fPIC");
 
-      for Driver ("Ada") use "@GNAT_LLVM_BIN@/llvm-gcc";
+      for Driver ("Ada") use Bin & "llvm-gcc";
       for Language_Kind ("Ada") use "unit_based";
       for Dependency_Kind ("Ada") use "ALI_File";
       for Leading_Required_Switches ("Ada") use
-        ("-c", "-x", "ada", "-gnatA", "--target=@TRIPLE@", "--RTS=@RTS@")
+        ("-c", "-x", "ada", "-gnatA", "--target=" & Triple, "--RTS=" & RTS)
         & Compiler'Leading_Required_Switches ("Ada");
       for Mapping_File_Switches ("Ada") use ("-gnatem=");
       for Mapping_Spec_Suffix ("Ada") use "%s";
@@ -113,15 +122,15 @@ configuration project Default is
       for Bindfile_Option_Substitution ("-shared") use ();
       for Required_Switches ("Ada") use
         Binder'Required_Switches ("Ada")
-        & ("gnatbind_prefix=llvm-", "--RTS=@RTS@");
+        & ("--gnatbind_path=" & Bin & "llvm-gnatbind", "--RTS=" & RTS);
       for Objects_Path_File ("Ada") use "ADA_PRJ_OBJECTS_FILE";
-      for Driver ("Ada") use "@GPRBIND@";
+      for Driver ("Ada") use Tools & "gprbind";
    end Binder;
 
    package Linker is
       for Driver use Compiler'Driver ("Ada");
       for Required_Switches use
-        Linker'Required_Switches & ("--target=@TRIPLE@");
+        Linker'Required_Switches & ("--target=" & Triple);
       for Export_File_Format use "GNU";
       for Export_File_Switch use "-Wl,--version-script=";
       for Map_File_Option use "-Wl,-Map,";

@@ -7,9 +7,12 @@ It needs a built `llvm-interface` and its native runtime:
 
     ./run.sh
 
-On an arm64 Android device, with the runtime of `make android`:
+On an arm64 Android device, with the runtime of `make android`, or for another
+ABI with `ANDROID_ABI`. For x86_64, it runs on an x86_64 Linux host if `ADB` is
+not set:
 
     ADB="adb -s SERIAL" ./run.sh android
+    ANDROID_ABI=x86_64 ./run.sh android
 
 The host GNAT, as a control. Its `stack overflow` check fails when optimizing,
 since GCC decides that a function that only calls itself can't raise:

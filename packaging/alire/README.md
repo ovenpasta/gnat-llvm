@@ -8,8 +8,9 @@ Two crates make GNAT-LLVM usable from Alire:
 
 - `gnat_llvm` - binary toolchain crate (provides `gnat` at its own version,
   e.g. `gnat=16.1.3`): the
-  compiler, the native and all wasm32 runtimes, and (in release builds) a
-  bundled static `clang` / `wasm-ld`. Defined here.
+  compiler, the native and all wasm32 runtimes, the Android ones (x86_64
+  Linux), and (in release builds) a bundled static `clang` / `wasm-ld`. Defined
+  here.
 - `adawebpack` - source crate with the Web API bindings; its manifest is
   `alire.toml` at the root of the adawebpack repository. It depends on
   `gnat_llvm` and selects the runtime.
@@ -32,11 +33,13 @@ Two crates make GNAT-LLVM usable from Alire:
 - `hello_wasi/` - crate depending on `gnat_llvm` only, `rts-wasm-wasi-eh`,
   linked with the bundled wasi-libc; `node run.mjs bin/hello_wasi.wasm`
   runs it under node:wasi (args, exception, file I/O, exit status 3).
+- `hello_android/` - crate depending on `gnat_llvm` only, a command-line
+  program for Android; see "Android" below.
 - `hello_web/` - crate depending on `adawebpack` (path pin to the in-tree
   checkout); `alr exec -- node run.mjs` runs it with the real
   `adawebpack.mjs` glue and a minimal DOM stand-in.
-- `../ci/build-llvm.sh`, `../ci/build-toolchain.sh` and
-  `../../.github/workflows/release.yml` - release builds, see below.
+- `../ci/build-llvm.sh`, `../ci/build-toolchain.sh`, `../ci/android-sdk.sh`
+  and `../../.github/workflows/release.yml` - release builds, see below.
 
 ## Selecting a runtime
 
@@ -89,6 +92,25 @@ for Runtime ("Ada") use
 Selecting a runtime by bare name (`"rts-wasm-eh"`) does not work: gprconfig
 does not search the toolchain's `lib/gnat-llvm/wasm32` directory.
 
+## Android
+
+The Android runtimes need the user's Android NDK, r28 or later, in
+`ANDROID_NDK`. gprbuild gets the target and the runtime from the runtime's
+`android.cgpr`, which only has paths relative to itself:
+
+```sh
+export ANDROID_NDK=/path/to/android-ndk-r30
+eval "$(alr printenv)"
+alr build -- --config=$GNAT_LLVM_PREFIX/lib/gnat-llvm/aarch64-linux-android/rts-android/android.cgpr
+```
+
+`share/gnat-llvm/android/app` in the toolchain has the examples of apps. See
+[BUILD-ANDROID.md](../../llvm-interface/BUILD-ANDROID.md).
+
+`make-dist.sh` packages the Android runtimes that `make android` has built.
+Build them with `ANDROID_CFLAGS=-O2`, as the releases, to leave out the debug
+information.
+
 ## Local test
 
 ```sh
@@ -106,9 +128,10 @@ crate's `alire/` directory so `alr build` deploys the new one.
 
 Remove the local index with `alr index --del gnat_llvm_local`.
 
-The locally built tarball links the host's shared `libLLVM` /
+**Never publish a locally built tarball.** It links the host's shared `libLLVM` /
 `libclang-cpp` (and icu, libxml2, ...), so it only works on the build
-machine.
+machine, and the `.ali` files and debug information of its runtimes have the
+paths of your directories. Releases come from `release.yml` only.
 
 ## Release builds
 
@@ -125,10 +148,16 @@ machine.
    llvm-bindings, adawebpack and bb-runtimes; the Production compiler
    linked statically against LLVM; the native runtime; all wasm32 runtimes
    (legacy and exnref) with emsdk 5.0.2 and wasi-sysroot 34.
+   On x86_64, `android-sdk.sh ndk` and `build-toolchain.sh android` then make
+   the Android runtimes, without debug information. There is no NDK for
+   aarch64 Linux.
 4. `make-dist.sh` with the bundled LLVM tools and the release URL, then
    smoke tests of the standalone wasm32 (`hello_wasm`), WASI (`hello_wasi`)
    and native runtimes, and of code generation for each bundled backend
-   (there are no runtimes for the embedded targets yet).
+   (there are no runtimes for the embedded targets yet). `hello_android` is
+   built for each ABI from the unpacked tarball, and run on the runner
+   (x86_64) and under qemu (arm64); the real tests of Android are in
+   `android.yml`.
 5. The release job merges the per-platform origin blocks into
    `gnat_llvm-<version>.toml` and creates a draft GitHub release with the
    tarballs and the manifest.

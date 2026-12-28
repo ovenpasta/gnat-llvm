@@ -1,3 +1,5 @@
+--  SPDX-License-Identifier: Apache-2.0
+
 with Ada.Containers.Generic_Array_Sort;
 with Android_App;
 with Android_Log;

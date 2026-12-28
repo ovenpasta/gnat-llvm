@@ -1,5 +1,5 @@
 #!/bin/bash
-#  Android smoke test (ANDROID.md, Phase 1): compile the Ada unit Smoke
+#  Android smoke test (ANDROID.md): compile the Ada unit Smoke
 #  with llvm-gcc for an Android triple, link it with a C main using the NDK
 #  clang (PIE and -static), check the ELF headers, and run it:
 #

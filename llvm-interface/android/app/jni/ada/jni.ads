@@ -1,3 +1,5 @@
+--  SPDX-License-Identifier: Apache-2.0
+
 --  A small part of the Java Native Interface: strings, arrays of int, and
 --  exceptions. More functions can be added in the same way, with their index
 --  in JNINativeInterface (the NDK's jni.h, or the JNI specification).

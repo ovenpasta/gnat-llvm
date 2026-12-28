@@ -1,4 +1,4 @@
---  Android runtime check (ANDROID.md, Phase 2): exceptions, the signal to
+--  Android runtime check (ANDROID.md): exceptions, the signal to
 --  exception path, tasking, delay and Ada.Calendar, with the full runtime.
 --
 --  rts_check            run every check, print "rts check: PASS" and exit

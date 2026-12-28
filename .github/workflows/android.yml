@@ -1,0 +1,201 @@
+#  Build GNAT LLVM and its Android runtimes, and run the Android tests: the
+#  x86_64 ones and ACATS in Google's emulator, and what works of the arm64
+#  ones under qemu-user.
+#
+#  On every push, as for the other targets, since a change of the compiler can
+#  break any of them; it takes a job of about an hour. Changes that only
+#  concern documentation or WebAssembly don't start it.
+#
+#  The emulator runs in the same container as all the rest: that only takes
+#  /dev/kvm, which GitHub's x86_64 Linux runners have.
+
+name: Android
+
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - "**.md"
+      - "llvm-interface/wasm*/**"
+      - "packaging/alire/**"
+      - ".github/workflows/acats*.yml"
+      - ".github/workflows/release.yml"
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "llvm-interface/wasm*/**"
+      - "packaging/alire/**"
+      - ".github/workflows/acats*.yml"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  #  As in acats.yml
+  GNAT_FSF: "16.1.0-1"
+  GNAT_SHA: 9f74f58a827a2ad40dd84c72a413e75ea52888e0d8f7e252fba4d26762402703
+  GPRBUILD_FSF: "26.0.0-1"
+  GPRBUILD_SHA: e3f27f2515ec04d963f6badade6595993b1c091ba15d1919a7c75aad1b7ed49b
+  ANDROID_NDK: /opt/android/ndk
+  ANDROID_SDK: /opt/android/sdk
+  JAVA_HOME: /usr/lib/jvm/java-21-openjdk-amd64
+  EMULATOR: /opt/android/sdk/platform-tools/adb -s emulator-5554
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+      options: --device /dev/kvm --shm-size 2g --init
+      volumes:
+        - /usr/local/lib/android:/runner-android
+    timeout-minutes: 120
+    steps:
+      #  The job needs about 17 GB.  The runner's own Android SDK takes many,
+      #  and has other versions.
+      - name: Make room
+        run: |
+          rm -rf /runner-android/*
+          df -h /
+          free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+          if [ "$free" -lt 20 ]; then
+            echo "::error::Only $free GB free on the runner, and this needs 20"
+            exit 1
+          fi
+
+      - name: Install packages
+        run: |
+          echo 'deb http://deb.debian.org/debian trixie-backports main' \
+            > /etc/apt/sources.list.d/backports.list
+          apt-get update
+          #  The libraries are for the emulator
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git make python3 libc6-dev unzip \
+            qemu-user openjdk-21-jdk-headless \
+            libx11-6 libgl1 libpulse0
+          apt-get install -y --no-install-recommends -t trixie-backports \
+            llvm-21-dev libclang-21-dev clang-21 lld-21
+          apt-get clean
+          echo /usr/lib/llvm-21/bin >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+
+      - name: Install GNAT and gprbuild
+        run: |
+          fetch () {  # fetch NAME VERSION SHA256
+            curl -sSfL -o pkg.tar.gz "https://github.com/alire-project/GNAT-FSF-builds/releases/download/$1-$2/$1-x86_64-linux-$2.tar.gz"
+            echo "$3  pkg.tar.gz" | sha256sum -c -
+            mkdir -p "/opt/$1" && tar -C "/opt/$1" --strip-components=1 -xzf pkg.tar.gz
+            rm pkg.tar.gz
+            echo "/opt/$1/bin" >> "$GITHUB_PATH"
+          }
+          fetch gnat "$GNAT_FSF" "$GNAT_SHA"
+          fetch gprbuild "$GPRBUILD_FSF" "$GPRBUILD_SHA"
+
+      - name: Install the Android NDK, SDK and emulator
+        run: |
+          packaging/ci/android-sdk.sh ndk
+          rm -rf "$ANDROID_NDK"/{simpleperf,shader-tools,prebuilt} \
+            "$ANDROID_NDK"/toolchains/llvm/prebuilt/linux-x86_64/{musl,python3}
+          packaging/ci/android-sdk.sh app
+          packaging/ci/android-sdk.sh emulator 36 29
+          #  Fail now rather than after the builds
+          "$ANDROID_SDK/emulator/emulator" -accel-check
+          df -h /
+
+      - name: Fetch sources
+        run: |
+          packaging/ci/build-toolchain.sh sources
+          rm -rf llvm-interface/gcc/.git
+
+      #  The native runtime is for android/checks, which compares with it
+      - name: Build compiler and native runtime
+        run: |
+          make -C llvm-interface PROCS="$(nproc)" \
+            LLVM_CONFIG=/usr/lib/llvm-21/bin/llvm-config \
+            CLANG_LINK_LIB=clangBasic llvm_target="$(gcc -dumpmachine)" \
+            gnatlib-automated
+
+      - name: Build Android runtimes
+        run: |
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            make -C llvm-interface -o build -o setup PROCS="$(nproc)" \
+              LLVM_CONFIG=/usr/lib/llvm-21/bin/llvm-config \
+              ANDROID_ABI=$abi android
+          done
+
+      #  32-bit bionic doesn't run here (process numbers over 65535), so
+      #  armeabi-v7a is only built and linked: exit status 2, nothing ran
+      - name: Test arm64 and armeabi-v7a under qemu-user
+        run: |
+          llvm-interface/android/smoke/run.sh aarch64 armv7a
+          ANDROID_ABI=arm64-v8a llvm-interface/android/rts/run.sh
+          ANDROID_ABI=armeabi-v7a llvm-interface/android/rts/run.sh ||
+            [ $? = 2 ]
+
+      #  From here on, a failed test doesn't keep the others from running
+      - name: Start the emulator, Android 16
+        id: emulator
+        run: packaging/ci/android-sdk.sh start 36
+
+      - name: Test the runtime
+        env:
+          ANDROID_ABI: x86_64
+        run: ADB=$EMULATOR llvm-interface/android/run.sh
+
+      - name: Test apps
+        if: ${{ !cancelled() && steps.emulator.outcome == 'success' }}
+        env:
+          ANDROID_ABIS: x86_64
+        run: ADB=$EMULATOR llvm-interface/android/app/run.sh
+
+      - name: Run ACATS
+        if: ${{ !cancelled() && steps.emulator.outcome == 'success' }}
+        run: |
+          #  "shell: bash" sets pipefail, so a failing test fails this step
+          python3 testsuite/gcc-acats/gcc_acats.py --target android \
+            --adb "$EMULATOR" --rts \
+            llvm-interface/lib/gnat-llvm/x86_64-linux-android/rts-android |
+            tee acats.txt
+
+      #  The oldest version that the runtime is for
+      - name: Test the runtime on Android 10
+        if: ${{ !cancelled() && steps.emulator.outcome == 'success' }}
+        env:
+          ANDROID_ABI: x86_64
+        run: |
+          df -h /
+          packaging/ci/android-sdk.sh stop
+          packaging/ci/android-sdk.sh start 29
+          ADB=$EMULATOR llvm-interface/android/run.sh
+
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f acats.txt ]; then
+            { echo "### ACATS 4, Android x86_64"; echo '```'
+              sed '/^Results:/,$d' acats.txt
+              echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload results and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: |
+            /opt/android/sdk/home/emulator.log
+            testsuite/gcc-acats/work/*/results.txt
+            testsuite/gcc-acats/work/*/support.log
+            testsuite/gcc-acats/work/*/tests/*/*/*.log
+          if-no-files-found: ignore

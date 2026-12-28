@@ -1,6 +1,8 @@
 # Build/test results directories
 bin
 lib
+!/android/app/lib
+/libexec
 obj-tools
 # Made by the runtime build, for runtimes with cfsetxspeed.c
 cfsetxspeed-symbol-probe

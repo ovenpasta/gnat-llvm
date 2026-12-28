@@ -1,10 +1,12 @@
 #!/bin/bash
-#  Ada in Android apps (ANDROID.md, Phase 4): build the two examples, jni/
+#  SPDX-License-Identifier: Apache-2.0
+#
+#  Ada in Android apps (ANDROID.md): build the two examples, jni/
 #  (org.example.gnatllvm.jni, Java that calls Ada) and native/
 #  (org.example.gnatllvm.activity, a NativeActivity in Ada), as APKs with the
-#  libraries for arm64-v8a and armeabi-v7a, and check the libraries. With ADB
-#  set, also install them, run them with each ABI of the device, check what
-#  they write to its log, and uninstall them.
+#  libraries for each of ANDROID_ABIS, and check the libraries. With ADB set,
+#  also install them, run them with each ABI of the device, check what they
+#  write to its log, and uninstall them.
 #
 #  Usage: run.sh
 #
@@ -13,6 +15,8 @@
 #                  which may be the Windows adb.exe under WSL: the APKs are
 #                  then staged in a Windows directory
 #    ADB_STAGE     that directory (default: %TEMP%\gnat-llvm-app)
+#    ANDROID_ABIS  the ABIs, of arm64-v8a, armeabi-v7a and x86_64 (default: the
+#                  first two)
 #    ANDROID_NDK   NDK root (default: $HOME/android/ndk)
 #    ANDROID_SDK   SDK root, with build-tools and a platform (default:
 #                  $HOME/android/sdk)
@@ -23,7 +27,7 @@
 #    OUT           build directory (default: a new temporary directory). The
 #                  APKs are OUT/jni.apk and OUT/activity.apk
 #
-#  gprbuild must be on the PATH, and the runtimes of both ABIs made by "make
+#  gprbuild must be on the PATH, and the runtimes of these ABIs made by "make
 #  android". The device must be unlocked for the NativeActivity, which gets no
 #  window otherwise: that is reported as SKIPPED.
 #
@@ -50,7 +54,7 @@ read -r -a adb <<< "${ADB:-}"
 
 tag=GnatLLVM
 packages=(org.example.gnatllvm.jni org.example.gnatllvm.activity)
-abis=(arm64-v8a armeabi-v7a)
+read -r -a abis <<< "${ANDROID_ABIS:-arm64-v8a armeabi-v7a}"
 bionic=" libc.so libm.so libdl.so liblog.so libandroid.so "
 
 passed=0 failed=0 skipped=0
@@ -80,6 +84,8 @@ library () {
   case $abi in
     arm64-v8a)   triple=aarch64-linux-android ;;
     armeabi-v7a) triple=armv7a-linux-androideabi ;;
+    x86_64)      triple=x86_64-linux-android ;;
+    *) die "ANDROID_ABIS: $abi isn't arm64-v8a, armeabi-v7a or x86_64" ;;
   esac
   local rts=$gnat_llvm/../lib/gnat-llvm/$triple/rts-android
   [ -f "$rts/android.cgpr" ] ||
@@ -114,7 +120,7 @@ library () {
 
 #  apk DIRECTORY NAME APK: package $out/<NAME>, with the manifest of DIRECTORY
 apk () {
-  local dir=$here/$1 name=$2 apk=$out/$3 files=(lib) sources
+  local dir=$here/$1 name=$2 apk=$out/$3 files=(lib) sources classes
   rm -f "$apk" "$apk.tmp"
   "$tools/aapt2" link -o "$apk.tmp" --manifest "$dir/AndroidManifest.xml" \
     -I "$platform/android.jar" --debug-mode || return 1
@@ -124,10 +130,10 @@ apk () {
     mapfile -t sources < <(find "$dir/java" -name "*.java")
     javac -Xlint:all,-options -encoding UTF-8 -source 11 -target 11 \
       -classpath "$platform/android.jar" -d "$out/$name/classes" \
-      "${sources[@]}" &&
-      "$tools/d8" --min-api 29 --lib "$platform/android.jar" \
-        --output "$out/$name" $(find "$out/$name/classes" -name "*.class") ||
-      return 1
+      "${sources[@]}" || return 1
+    mapfile -t classes < <(find "$out/$name/classes" -name "*.class")
+    "$tools/d8" --min-api 29 --lib "$platform/android.jar" \
+      --output "$out/$name" "${classes[@]}" || return 1
     files+=(classes.dex)
   fi
   #  Libraries must not be compressed (0) to be used from the APK

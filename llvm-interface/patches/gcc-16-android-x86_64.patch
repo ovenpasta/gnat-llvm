@@ -1,0 +1,87 @@
+diff --git a/gcc/ada/Makefile.rtl b/gcc/ada/Makefile.rtl
+index c0b36bb..e342c66 100644
+--- a/gcc/ada/Makefile.rtl
++++ b/gcc/ada/Makefile.rtl
+@@ -1406,9 +1406,9 @@ ifeq ($(strip $(filter-out aarch64 arm wrs vxworks7%, $(target_cpu) $(target_ven
+ endif
+ endif
+ 
+-# ARM and AARCH64 Android
++# ARM, AARCH64 and x86-64 Android
+ ifeq ($(SELECTED_PAIRS),PAIRS_NONE)
+-ifeq ($(strip $(filter-out arm% aarch64 linux-android%,$(target_cpu) $(target_os))),)
++ifeq ($(strip $(filter-out arm% aarch64 x86_64 linux-android%,$(target_cpu) $(target_os))),)
+ 
+   LIBGNAT_TARGET_PAIRS = \
+   a-exetim.adb<libgnarl/a-exetim__posix.adb \
+@@ -1429,31 +1429,47 @@ ifeq ($(strip $(filter-out arm% aarch64 linux-android%,$(target_cpu) $(target_os
+   s-tpopsp.adb<libgnarl/s-tpopsp__tls.adb \
+   s-taspri.ads<libgnarl/s-taspri__posix.ads \
+   $(ATOMICS_TARGET_PAIRS) \
+-  $(ATOMICS_BUILTINS_TARGET_PAIRS) \
+-  system.ads<libgnat/system-linux-arm.ads
++  $(ATOMICS_BUILTINS_TARGET_PAIRS)
+ 
+   TOOLS_TARGET_PAIRS = indepsw.adb<indepsw-gnu.adb
+ 
+   EXTRA_GNATRTL_TASKING_OBJS=s-linux.o a-exetim.o
+ 
+-  # ARM and aarch64 rely on different unwinding mechanisms, and as
+-  # a 64bit target, aarch64 can also incorporate support for 128bit
+-  # arithmetic.
++  # ARM relies on another unwinding mechanism than aarch64 and x86-64, which,
++  # as 64bit targets, can also incorporate support for 128bit arithmetic.
+ 
+   ifeq ($(strip $(filter-out arm%, $(target_cpu))),)
+      SELECTED_PAIRS=arm-android
+ 
+      EH_MECHANISM=-arm
+      LIBGNAT_TARGET_PAIRS += \
+-       s-linux.ads<libgnarl/s-linux__android-arm.ads
++       s-linux.ads<libgnarl/s-linux__android-arm.ads \
++       system.ads<libgnat/system-linux-arm.ads
+   else
+-     SELECTED_PAIRS=aarch64-android
+-
+      EH_MECHANISM=-gcc
++
++     # Bionic has the same struct sigaction on all 64bit targets
+      LIBGNAT_TARGET_PAIRS += \
+-       s-dorepr.adb<libgnat/s-dorepr__fma.adb \
+        s-linux.ads<libgnarl/s-linux__android-aarch64.ads
+ 
++     ifeq ($(strip $(filter-out x86_64, $(target_cpu))),)
++        SELECTED_PAIRS=x86_64-android
++
++        # Not a-nuauco__x86, for the x87 Long_Long_Float: long double has
++        # 128 bits here, so Long_Long_Float is Long_Float (a-nallfl__wraplf).
++        # Nor the SIMD functions of glibc.
++        LIBGNAT_TARGET_PAIRS += \
++          system.ads<libgnat/system-linux-x86.ads
++
++        EXTRA_GNATRTL_NONTASKING_OBJS += g-sse.o g-ssvety.o
++     else
++        SELECTED_PAIRS=aarch64-android
++
++        LIBGNAT_TARGET_PAIRS += \
++          s-dorepr.adb<libgnat/s-dorepr__fma.adb \
++          system.ads<libgnat/system-linux-arm.ads
++     endif
++
+      LIBGNAT_TARGET_PAIRS += $(GNATRTL_128BIT_PAIRS)
+      EXTRA_GNATRTL_NONTASKING_OBJS += $(GNATRTL_128BIT_OBJS)
+   endif
+diff --git a/gcc/ada/init.c b/gcc/ada/init.c
+index 9abd0ab..ee0a85a 100644
+--- a/gcc/ada/init.c
++++ b/gcc/ada/init.c
+@@ -2881,6 +2881,9 @@ __gnat_adjust_context_for_raise (int signo ATTRIBUTE_UNUSED, void *ucontext)
+      for its FDE lookup and for the personality routine's call-site
+      lookup.  */
+   ((ucontext_t *) ucontext)->uc_mcontext.pc++;
++#elif defined(__x86_64__)
++  /* As for aarch64.  */
++  ((ucontext_t *) ucontext)->uc_mcontext.gregs[REG_RIP]++;
+ #endif
+ 
+   /* Other ports, based on dwarf2 unwinding, typically leverage

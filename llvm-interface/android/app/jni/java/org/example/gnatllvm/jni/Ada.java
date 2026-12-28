@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 package org.example.gnatllvm.jni;
 
 /** The native methods, written in Ada: see ada/native_methods.ads. */

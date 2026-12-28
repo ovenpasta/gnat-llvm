@@ -1,4 +1,4 @@
---  Phase 1 Android smoke test: an Ada unit with no run-time dependencies
+--  Android smoke test: an Ada unit with no run-time dependencies
 --  (compile with -gnatp), called from a C main linked by the NDK clang.
 
 with Interfaces.C; use Interfaces.C;

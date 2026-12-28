@@ -1,0 +1,24 @@
+--  SPDX-License-Identifier: Apache-2.0
+
+--  Support for Ada code in an Android app (see BUILD-ANDROID.md):
+--  Android_App starts the Ada runtime in an app's process, Android_Log writes
+--  to logcat. Meant to be with'ed by the project of the app's library.
+
+library project GNAT_Android is
+   type ABI_Kind is ("arm64-v8a", "armeabi-v7a", "x86_64");
+   ABI : ABI_Kind := external ("ANDROID_ABI", "arm64-v8a");
+   Build := external ("BUILD_DIR", "build");
+
+   for Languages use ("Ada", "C");
+   for Source_Dirs use (".");
+   for Object_Dir use Build & "/" & ABI & "/gnat_android/obj";
+   for Library_Dir use Build & "/" & ABI & "/gnat_android/lib";
+   for Library_Name use "gnat_android";
+   for Library_Kind use "static-pic";
+   for Create_Missing_Dirs use "True";
+
+   package Compiler is
+      for Default_Switches ("Ada") use ("-O2", "-g", "-gnatwa", "-gnat2012");
+      for Default_Switches ("C") use ("-O2", "-g", "-Wall", "-Wextra");
+   end Compiler;
+end GNAT_Android;

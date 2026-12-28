@@ -1,3 +1,5 @@
+--  SPDX-License-Identifier: Apache-2.0
+
 --  libadajni.so: the Ada runtime and the native methods in one library, for
 --  System.loadLibrary ("adajni"). Build it for each ABI:
 --

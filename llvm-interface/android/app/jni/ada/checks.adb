@@ -1,3 +1,5 @@
+--  SPDX-License-Identifier: Apache-2.0
+
 with Ada.Exceptions; use Ada.Exceptions;
 with Ada.Interrupts.Names;
 with Ada.Text_IO;

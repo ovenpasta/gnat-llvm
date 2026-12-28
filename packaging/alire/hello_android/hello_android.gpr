@@ -1,0 +1,26 @@
+--  A command-line program for Android. The ABI is that of the runtime whose
+--  android.cgpr gprbuild gets with --config; ANDROID_NDK must be set.
+
+project Hello_Android is
+
+   type Link_Kind is ("dynamic", "static");
+   Link : Link_Kind := external ("LINK", "dynamic");
+   --  A static executable also runs on Linux, directly or under qemu-user
+
+   for Source_Dirs use ("src");
+   for Object_Dir use "obj/" & Link;
+   for Exec_Dir use "bin";
+   for Main use ("hello_android.adb");
+
+   package Compiler is
+      for Switches ("Ada") use ("-O2");
+   end Compiler;
+
+   package Linker is
+      case Link is
+         when "static"  => for Switches ("Ada") use ("-static");
+         when "dynamic" => null;
+      end case;
+   end Linker;
+
+end Hello_Android;

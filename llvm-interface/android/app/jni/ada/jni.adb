@@ -1,3 +1,5 @@
+--  SPDX-License-Identifier: Apache-2.0
+
 with Ada.Characters.Conversions;
 with Ada.Strings.UTF_Encoding.Conversions;
 with Ada.Unchecked_Conversion;

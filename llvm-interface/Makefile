@@ -438,14 +438,14 @@ zfp: build
 zfp-opt: build-opt
 	$(MAKE) CFLAGS="$(CFLAGS)" EXTRALIBFLAGS="$(EXTRALIBFLAGS)" zfp-build
 
-# Android runtime (ANDROID.md, Phase 2): a full runtime, tasking included,
+# Android runtime (ANDROID.md): a full runtime, tasking included,
 # in lib/gnat-llvm/<arch>-linux-android(eabi)/rts-android, with static,
 # static-pic and shared libraries, built for API level ANDROID_API (the
 # minimum it supports; programs may link for a higher one). It is a cross
 # runtime made by quicklib, in a sub-make whose target variables describe
 # Android and never the host: the native runtime is untouched.
 #
-#   make android [ANDROID_ABI=arm64-v8a|armeabi-v7a] [ANDROID_API=29]
+#   make android [ANDROID_ABI=arm64-v8a|armeabi-v7a|x86_64] [ANDROID_API=29]
 #                [ANDROID_NDK=$HOME/android/ndk]
 #
 # Then, with bin/ on the PATH:
@@ -455,6 +455,7 @@ zfp-opt: build-opt
 # where <triple> is e.g. aarch64-linux-android29.
 
 ANDROID_NDK ?= $(HOME)/android/ndk
+export ANDROID_NDK
 ANDROID_API ?= 29
 ANDROID_ABI ?= arm64-v8a
 ANDROID_RTSBASE ?= rts-android
@@ -468,27 +469,28 @@ ifeq ($(ANDROID_ABI),arm64-v8a)
   android_target=aarch64-linux-android
 else ifeq ($(ANDROID_ABI),armeabi-v7a)
   android_target=armv7a-linux-androideabi
+else ifeq ($(ANDROID_ABI),x86_64)
+  android_target=x86_64-linux-android
 endif
 
 android_triple=$(android_target)$(ANDROID_API)
 android_rts=$(pwd)/lib/gnat-llvm/$(android_target)/$(ANDROID_RTSBASE)
-android_libexec=$(pwd)/libexec/gnat-llvm/$(android_target)
+android_libexec=$(pwd)/libexec/gnat-llvm
 android_stash=$(android_rts).tmp
-android_gprbuild=$(dir $(shell which gprbuild))
 android_cc=$(android_ndk_bin)/clang --target=$(android_triple)
+android_tools=llvm-helper llvm-ar llvm-ranlib llvm-nm llvm-strip gprbind gprlib
 
-# The sub-make's target variables. The link helper is the NDK's clang
-# binary itself, not its <triple>-clang wrapper scripts, which run
-# "`dirname $0`/clang" and so don't work through a link; llvm-gcc passes it
-# the --target, and the clang finds its sysroot and libraries by its real
-# location, so the NDK's lib/ needn't be copied either. s-oscons is
+# The sub-make's target variables. The link helper is android/tool.sh, which
+# runs the clang of the NDK in ANDROID_NDK, as the runtime's android.cgpr
+# does; llvm-gcc passes it the --target, and the clang finds its sysroot and
+# libraries by its own location, so none of them needs copying. s-oscons is
 # processed by the NDK's clang for the triple, with -fno-integrated-as as
 # for any clang (see OSCONS_SWITCHES above); CROSSGCC is for a GCC. The ARM
 # sigtramp-android.c includes <sigtramp-android-asm.h>, from adainclude.
 android_vars = \
   target=$(android_target) llvm_target=$(android_target) target_clang= \
   RTSBASE=$(ANDROID_RTSBASE) RTS_TRIPLE=$(android_triple) \
-  RTS_GPRFLAGS=--config=$(android_stash)/android.cgpr \
+  RTS_GPRFLAGS=--config=$(android_stash)/build.cgpr \
   OSCONS_CC="$(android_cc)" OSCONS_SWITCHES=-fno-integrated-as \
   CFLAGS="$(ANDROID_CFLAGS)" \
   EXTRALIBFLAGS="$(EXTRALIBFLAGS) -I$(android_rts)/adainclude"
@@ -500,28 +502,26 @@ android: build
 
 android-rts:
 ifeq ($(android_target),)
-	$(error ANDROID_ABI=$(ANDROID_ABI): use arm64-v8a or armeabi-v7a)
+	$(error ANDROID_ABI=$(ANDROID_ABI): use arm64-v8a, armeabi-v7a or x86_64)
 endif
 	@test -x "$(android_ndk_bin)/clang" || \
 	  { echo "no NDK clang in $(ANDROID_NDK) (set ANDROID_NDK)"; exit 1; }
-	@test -n "$(android_gprbuild)" && \
-	  test -x "$(android_gprbuild)../libexec/gprbuild/gprlib" || \
-	  { echo "no gprbuild (with its libexec/gprbuild/gprlib) on the PATH"; \
-	    exit 1; }
-	$(MKDIR) "$(android_libexec)/bin"
-	ln -sfn "$(android_ndk_bin)/clang" "$(android_libexec)/bin/llvm-helper"
-	ln -sfn "$(android_ndk_bin)/ld.lld" "$(android_libexec)/bin/ld.lld"
+	$(RMDIR) $(android_libexec)/$(android_target)
+	$(MKDIR) $(android_libexec)/android $(android_libexec)/$(android_target)/bin
+	cp -p android/tool.sh $(android_libexec)/android/tool
+	for t in $(android_tools); do \
+	  ln -s ../../android/tool $(android_libexec)/$(android_target)/bin/$$t \
+	    || exit 1; \
+	done
 	$(RMDIR) $(RTS) $(android_stash)
 	$(MKDIR) $(android_stash)
 	sed -e 's|@TARGET@|$(android_target)|g' \
-	    -e 's|@TRIPLE@|$(android_triple)|g' \
-	    -e 's|@RTS@|$(RTS)|g' \
-	    -e 's|@NDK_BIN@|$(android_ndk_bin)|g' \
-	    -e 's|@GNAT_LLVM_BIN@|$(pwd)/bin|g' \
-	    -e 's|@GPRLIB@|$(android_gprbuild)../libexec/gprbuild/gprlib|g' \
-	    -e 's|@GPRBIND@|$(android_gprbuild)../libexec/gprbuild/gprbind|g' \
+	    -e 's|@API@|$(ANDROID_API)|g' \
 	    -e 's|@GNAT_VERSION@|$(LIB_VERSION)|g' \
 	    android/android.cgpr.in > $(android_stash)/android.cgpr
+	# To build the runtime, one that isn't next to it: quicklib deletes RTS
+	sed -e "s|Default'Project_Dir|\"$(RTS)/\"|" \
+	    $(android_stash)/android.cgpr > $(android_stash)/build.cgpr
 	$(MAKE) quicklib LIBRARY_KIND=static-pic LN_S="cp -p"
 	# FSF gprbuild names the static-pic libraries lib<name>.a
 	for l in gnat gnarl; do \
@@ -538,15 +538,22 @@ endif
 	cd $(android_stash) && \
 	  $(android_cc) -shared -Wl,--no-undefined \
 	    -Wl,-soname,libgnat-$(LIB_VERSION).so -o libgnat-$(LIB_VERSION).so \
+	    -Wl,-Map,libgnat-$(LIB_VERSION).so.map \
 	    -Wl,--whole-archive libgnat_pic.a -Wl,--no-whole-archive -lm -ldl && \
 	  $(android_cc) -shared -Wl,--no-undefined \
 	    -Wl,-soname,libgnarl-$(LIB_VERSION).so -o libgnarl-$(LIB_VERSION).so \
+	    -Wl,-Map,libgnarl-$(LIB_VERSION).so.map \
 	    -Wl,--whole-archive libgnarl_pic.a -Wl,--no-whole-archive \
 	    -L. -lgnat-$(LIB_VERSION) && \
 	  ln -sfn libgnat-$(LIB_VERSION).so libgnat.so && \
 	  ln -sfn libgnarl-$(LIB_VERSION).so libgnarl.so
+	# They have object files of the NDK
+	android/notice.sh "$(android_ndk_bin)" $(android_stash) \
+	  $(android_stash)/lib*.map
+	$(RM) $(android_stash)/lib*.map
 	$(RMDIR) $(RTS)
 	$(MAKE) quicklib LN_S="cp -p"
+	$(RM) $(android_stash)/build.cgpr
 	$(MV) $(android_stash)/* $(RTS)
 	$(MV) $(RTS)/lib*.a $(RTS)/lib*.so $(RTSLIB)
 	$(RMDIR) $(android_stash) $(RTSOBJ)

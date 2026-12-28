@@ -1,20 +1,24 @@
 name = "gnat_llvm"
 version = "@VERSION@"
 provides = ["gnat=@VERSION@"]
-description = "GNAT-LLVM Ada compiler with WebAssembly and native runtimes"
+description = "GNAT-LLVM Ada compiler, native, WebAssembly and Android runtimes"
 long-description = """
 GNAT-LLVM (GCC @GCC_VERSION@ front end, LLVM 21 back end) with prebuilt runtimes:
 
 - wasm32: rts-wasm, rts-wasm-eh, rts-wasm-emcc, rts-wasm-emcc-eh,
   rts-wasm-wasi-eh (and -exnref variants of the EH runtimes)
 - native: rts-native
+- Android 10 or later: rts-android for arm64-v8a, armeabi-v7a and x86_64, on
+  x86_64 Linux. They need the Android NDK, r28 or later
 
 Projects use `for Target use "llvm";` and select a runtime with
 `for Runtime ("Ada") use external ("GNAT_LLVM_PREFIX") & "/lib/gnat-llvm/wasm32/rts-wasm-eh";`
+For Android, give gprbuild the runtime's android.cgpr with --config; see
+https://github.com/ovenpasta/gnat-llvm/blob/master/llvm-interface/BUILD-ANDROID.md
 """
 maintainers = ["Aldo Nicolas Bruno <ovenpasta@pizzahack.eu>"]
 maintainers-logins = ["ovenpasta"]
-licenses = "GPL-3.0-or-later AND GPL-3.0-or-later WITH GCC-exception-3.1"
+licenses = "GPL-3.0-or-later AND GPL-3.0-or-later WITH GCC-exception-3.1 AND Apache-2.0"
 website = "https://github.com/ovenpasta/gnat-llvm"
 
 auto-gpr-with = false

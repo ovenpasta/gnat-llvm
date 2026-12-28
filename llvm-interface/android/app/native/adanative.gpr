@@ -1,3 +1,5 @@
+--  SPDX-License-Identifier: Apache-2.0
+
 --  libadanative.so: the Ada runtime, the app and android_native_app_glue in
 --  one library, which android.app.NativeActivity loads (the lib_name in
 --  AndroidManifest.xml). Build it as jni/adajni.gpr, with the NDK's directory

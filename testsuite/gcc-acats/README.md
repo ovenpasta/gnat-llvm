@@ -41,6 +41,12 @@ android`:
 chooses another runtime, such as the one for armeabi-v7a, and the target
 follows from its directory.
 
+For x86_64, `--on-host` links static executables and runs them here, on x86_64
+Linux, without a device:
+
+    ./gcc_acats.py --target android --on-host \
+      --rts ../../llvm-interface/lib/gnat-llvm/x86_64-linux-android/rts-android
+
 The tests are built here, `-j` at a time, and run on the device in batches of
 up to 120, `--device-jobs` at a time (default 4), by `run_android.sh`. That
 script gives each test its own directory and time limit, and its results come
@@ -83,5 +89,5 @@ listed in `MUST_RAISE`, must instead end with an unhandled exception, shown in
 the output. The exit status is 1 if any test fails.
 
 `c394001` expects an aborted task to be terminated within a millisecond, and
-fails now and then on a busy machine, with GCC's GNAT too. On the host, it only
-counts as failed after five failures in a row (`FLAKY`).
+fails now and then on a busy machine, with GCC's GNAT too. It only counts as failed
+after five failures in a row (`FLAKY`).

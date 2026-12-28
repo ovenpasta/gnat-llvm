@@ -43,6 +43,13 @@ esac
 NAME=gnat_llvm-$VERSION-$ARCH-$OS
 STAGE=$OUT/stage/$NAME
 
+#  Only delete what a previous run made
+for f in "$OUT"/stage/* "$OUT"/stage/.[!.]*; do
+   case ${f##*/} in
+      gnat_llvm-* | '*' | '.[!.]*') ;;
+      *) echo "error: $f isn't from make-dist.sh; not deleting it" >&2; exit 1 ;;
+   esac
+done
 rm -rf "$OUT/stage"
 mkdir -p "$STAGE/bin" "$STAGE/lib"
 
@@ -69,6 +76,18 @@ done
 tar -C "$LLVM_INTERFACE/lib" -X "$EXCLUDES" -chf - gnat-llvm \
   | tar -C "$STAGE/lib" -xf -
 rm "$EXCLUDES"
+
+#  The Android runtimes' shared libraries: links again, not copies.  They have
+#  parts of the NDK.
+for l in "$STAGE"/lib/gnat-llvm/*-android*/rts-*/adalib/libgna*-*.so; do
+   if [ -f "$l" ]; then
+      if [ ! -s "${l%/adalib/*}/NOTICE" ]; then
+         echo "error: no NOTICE for $l: build the runtime again" >&2
+         exit 1
+      fi
+      ln -sf "${l##*/}" "${l%-*}.so"
+   fi
+done
 
 #  lib/rts-native -> gnat-llvm/<triple>/rts-native: where the gprconfig
 #  knowledge base of FSF gprbuild looks for the GNAT_LLVM native runtime.
@@ -129,6 +148,13 @@ fi
 mkdir -p "$STAGE/share/gnat-llvm"
 cp "$LLVM_INTERFACE/adawebpack_src/source/adawebpack.mjs" \
    "$STAGE/share/gnat-llvm/"
+
+#  The examples of Android apps, and the support library to build others with
+if ls -d "$STAGE"/lib/gnat-llvm/*-android*/rts-android > /dev/null 2>&1; then
+   mkdir -p "$STAGE/share/gnat-llvm/android"
+   tar -C "$LLVM_INTERFACE/android" --exclude=build --exclude=.gitignore \
+       -cf - app | tar -C "$STAGE/share/gnat-llvm/android" -xf -
+fi
 
 cp "$LLVM_INTERFACE/../COPYING3" "$STAGE/"
 

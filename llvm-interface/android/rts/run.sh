@@ -1,5 +1,5 @@
 #!/bin/bash
-#  Android runtime test (ANDROID.md, Phase 2): build hello.adb,
+#  Android runtime test (ANDROID.md): build hello.adb,
 #  rts_check.adb and segv_notask.adb against the full runtime made by
 #  "make android", with llvm-gnatmake as PIE and static executables,
 #  rts_check also with the shared runtime (libgnat-NN.so), and hello with
@@ -7,7 +7,8 @@
 #
 #  - the static executables on the host, under qemu-aarch64 or qemu-arm
 #    (32-bit bionic aborts when the host's pid_max is above 65535, so the
-#    armeabi-v7a host runs are skipped then),
+#    armeabi-v7a host runs are skipped then), or directly for x86_64 on an
+#    x86_64 Linux host,
 #  - every executable on a device or emulator, if ADB is set.
 #
 #  rts_check runs its checks (exceptions, a null dereference turned into
@@ -26,7 +27,7 @@
 #  Environment:
 #    ANDROID_NDK   NDK root (default: $HOME/android/ndk)
 #    ANDROID_API   API level to compile and link for (default: 29)
-#    ANDROID_ABI   arm64-v8a (default) or armeabi-v7a
+#    ANDROID_ABI   arm64-v8a (default), armeabi-v7a or x86_64
 #    ADAFLAGS      compiler switches for the llvm-gnatmake builds
 #                  (default: -O2)
 #    RTS           runtime root (default: the one "make android" makes)
@@ -55,6 +56,7 @@ abspath () {
 
 here=$(cd "$(dirname "$0")" && pwd)
 ndk=$(abspath "${ANDROID_NDK:-$HOME/android/ndk}")
+export ANDROID_NDK=$ndk
 api=${ANDROID_API:-29}
 abi=${ANDROID_ABI:-arm64-v8a}
 gnat_llvm=$(abspath "${GNAT_LLVM:-$here/../../bin}")
@@ -68,7 +70,9 @@ case $abi in
                page=0x4000 linker=/system/bin/linker64 ptr=8 ;;
   armeabi-v7a) target=armv7a-linux-androideabi qemu_name=qemu-arm
                page=0x1000 linker=/system/bin/linker ptr=4 ;;
-  *) echo "error: ANDROID_ABI=$abi: use arm64-v8a or armeabi-v7a" >&2
+  x86_64)      target=x86_64-linux-android qemu_name=
+               page=0x4000 linker=/system/bin/linker64 ptr=8 ;;
+  *) echo "error: ANDROID_ABI=$abi: use arm64-v8a, armeabi-v7a or x86_64" >&2
      exit 1 ;;
 esac
 triple=$target$api
@@ -218,7 +222,8 @@ push () {
   return $status
 }
 
-if [ -n "$qemu_dir" ]; then qemu=$qemu_dir/$qemu_name
+if [ -z "$qemu_name" ]; then qemu=
+elif [ -n "$qemu_dir" ]; then qemu=$qemu_dir/$qemu_name
 elif command -v $qemu_name > /dev/null; then qemu=$(command -v $qemu_name)
 else qemu=$HOME/android/qemu/usr/bin/$qemu_name
 fi
@@ -278,8 +283,8 @@ else
 fi
 
 #  ELF checks: PIE or static, for Android, LOAD segments aligned to the
-#  ABI's largest page size (16 KB for arm64-v8a, 4 KB for armeabi-v7a),
-#  TLS segment aligned to 8 words, as bionic requires of executables;
+#  ABI's largest page size (16 KB for the 64-bit ones, 4 KB for armeabi-v7a),
+#  TLS segment aligned to 8 words, as bionic requires of executables on Arm;
 #  the shared runtime's libraries needed, no run path
 lib_version=$(cd "$rts/adalib" && ls libgnat-*.so 2> /dev/null |
               sed -n 's/^libgnat-\(.*\)\.so$/\1/p' | head -1)
@@ -296,7 +301,7 @@ for exe in "${exes[@]}"; do
     [ $((a)) -ge $((page)) ] && [ $((a % page)) -eq 0 ] || ok=false
   done
   for a in $(awk '$1 == "TLS" { print $NF }' $exe.elf); do
-    [ $((a)) -ge $((8 * ptr)) ] || ok=false
+    [ $abi = x86_64 ] || [ $((a)) -ge $((8 * ptr)) ] || ok=false
   done
   case $exe in
     *_shared)
@@ -316,6 +321,12 @@ for exe in "${exes[@]}"; do
   if [ $ptr = 4 ] && [ "$pid_max" -gt 65535 ]; then
     skip "$exe on host (32-bit bionic needs pid_max <= 65535," \
          "here $pid_max)"
+  elif [ $abi = x86_64 ]; then
+    if [ "$(uname -s -m)" = "Linux x86_64" ]; then
+      run_all host $exe
+    else
+      skip "$exe on host (not an x86_64 Linux host)"
+    fi
   elif [ -x "$qemu" ]; then
     run_all qemu $exe "$qemu"
   else
@@ -350,6 +361,7 @@ echo "android rts: $passed passed, $failed failed, $skipped skipped" \
 if [ $failed -gt 0 ]; then
   exit 1
 elif ! compgen -G "$out/*.qemu.out" > /dev/null &&
+     ! compgen -G "$out/*.host.out" > /dev/null &&
      ! compgen -G "$out/*.device.out" > /dev/null; then
   echo "android rts: NOTHING RAN (no executable was run)"
   exit 2

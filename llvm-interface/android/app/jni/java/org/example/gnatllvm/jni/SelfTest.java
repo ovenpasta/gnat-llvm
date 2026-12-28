@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 package org.example.gnatllvm.jni;
 
 import android.app.Instrumentation;
@@ -99,8 +101,8 @@ public class SelfTest extends Instrumentation {
         expect("StackOverflowError, " + where, "caught", SelfTest::stackOverflow);
         for (int i = 0; i < Ada.CHECKS.length; i++) {
             final int what = i;
-            if (what == 1 && !Process.is64Bit()) {
-                continue; // memcpy has wrong unwind tables there
+            if (what == 1 && !"aarch64".equals(System.getProperty("os.arch"))) {
+                continue; // only handled there, see Android_App
             }
             expect(Ada.CHECKS[i] + ", " + where, "ok", () -> Ada.check(what));
         }

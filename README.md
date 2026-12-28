@@ -5,6 +5,7 @@ GNAT LLVM
 [![ACATS native](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-native.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-native.yml)
 [![ACATS native -g](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-native-g.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-native-g.yml)
 [![ACATS gcc](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-gcc.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-gcc.yml)
+[![Android](https://github.com/ovenpasta/gnat-llvm/actions/workflows/android.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/android.yml)
 [![ACATS wasi](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-wasi.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-wasi.yml)
 
 This is an Ada compiler based on LLVM, connecting the GNAT front-end to the
@@ -49,11 +50,12 @@ To build GNAT LLVM from sources, follow these steps:
       git -C llvm-interface/gcc apply ../patches/gcc-16-arm-clang-raise-gcc.patch
       git -C llvm-interface/gcc apply ../patches/gcc-16-android-arm-dorepr.patch
       git -C llvm-interface/gcc apply ../patches/gcc-16-android-abort-signal.patch
+      git -C llvm-interface/gcc apply ../patches/gcc-16-android-x86_64.patch
       git -C llvm-interface/gcc apply ../patches/gcc-16-foreign-thread-tasks.patch
 
   The first is a `Repinfo` accessor patch needed by GNAT-LLVM generally; the
   next two enable the WebAssembly exception-handling runtimes, and the fourth
-  makes the binder finalize library-level objects on them. The next seven are
+  makes the binder finalize library-level objects on them. The next eight are
   for the Android runtimes (see `llvm-interface/ANDROID.md`): one makes
   exceptions raised from signals (such as a null dereference) work on aarch64
   Android, one lets Clang compile `tracebak.c` for ARM EHABI targets, one lets
@@ -61,9 +63,10 @@ To build GNAT LLVM from sources, follow these steps:
   makes `Ada.Calendar` know the local time zone and `Get_Immediate` not wait
   for the end of a line, one makes exception handlers work on ARM EHABI
   targets when Clang compiles `raise-gcc.c`, one keeps 32-bit Android from
-  needing `fmaf` of the math library, and one leaves `SIGABRT` to Android's
-  crash reports. The last is for all targets: a subprogram called by a thread
-  that Ada didn't create waits for the tasks declared in it.
+  needing `fmaf` of the math library, one leaves `SIGABRT` to Android's crash
+  reports, and one adds x86_64 Android. The last is for all targets: a
+  subprogram called by a thread that Ada didn't create waits for the tasks
+  declared in it.
 
   then under non Windows systems:
 
@@ -151,6 +154,8 @@ Additional docs
 - GCC 15 compiler migration notes: [llvm-interface/PORTING-GCC15.md](llvm-interface/PORTING-GCC15.md)
 - Separate runtime packaging support: [llvm-interface/SEPARATE-RUNTIMES.md](llvm-interface/SEPARATE-RUNTIMES.md)
 - WebAssembly runtime build workflow: [llvm-interface/BUILD-WASM.md](llvm-interface/BUILD-WASM.md)
+- Ada programs and apps for Android: [llvm-interface/BUILD-ANDROID.md](llvm-interface/BUILD-ANDROID.md),
+  and how the port works: [llvm-interface/ANDROID.md](llvm-interface/ANDROID.md)
 - Running ACATS: [testsuite/gcc-acats/README.md](testsuite/gcc-acats/README.md)
 
 Targets and Runtimes
@@ -166,6 +171,7 @@ All runtimes are installed under `llvm-interface/` after building.
 | WASM standalone     | `make wasm`, `make wasm-eh`     | `lib/gnat-llvm/wasm32/rts-wasm[-eh]/`        |
 | WASM Emscripten     | `make wasm-emcc`, `make wasm-emcc-eh` | `lib/gnat-llvm/wasm32/rts-wasm-emcc[-eh]/` |
 | WASM WASI           | `make wasm-wasi-eh`             | `lib/gnat-llvm/wasm32/rts-wasm-wasi-eh/`     |
+| Android             | `make android ANDROID_ABI=...`  | `lib/gnat-llvm/<triple>/rts-android/`        |
 | CCG                 | `make ccg`                      | `lib/gnat-llvm/<triple>/rts-ccg/`            |
 | LLVM bitcode        | `make gnatlib-bc`               | `.bc` files alongside native `adalib/`       |
 | SymCC               | `make gnatlib-symcc-automated`  | `lib/gnat-llvm/<triple>/rts-native/`         |
@@ -190,6 +196,11 @@ wasi-libc sysroot in `WASI_SYSROOT`). The legacy `try`/`catch` encoding is the
 default; set `GNAT_WASM_EH=exnref` to use the standardized exnref encoding
 instead. The plain `rts-wasm` / `rts-wasm-emcc` runtimes stay
 `No_Exception_Propagation` (local handlers only).
+
+**Android** has a full runtime, tasking included, for Android 10 or later on
+arm64-v8a, armeabi-v7a and x86_64, for command-line programs and for apps. It
+needs the Android NDK; see
+[llvm-interface/BUILD-ANDROID.md](llvm-interface/BUILD-ANDROID.md).
 
 **CCG** (C Code Generator) translates Ada to C via LLVM IR. Activate with
 the `CCG=1` environment variable, or name the compiler binary `c-*` (e.g.
@@ -272,3 +283,7 @@ License
 
 The GNAT LLVM tool is licensed under the GNU General Public License version 3
 or later; see file `COPYING3` for details.
+
+The support library and the examples for Android apps, in
+`llvm-interface/android/app`, are licensed under the Apache License 2.0; see the
+`LICENSE` file there.

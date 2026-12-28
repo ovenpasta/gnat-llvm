@@ -13,7 +13,9 @@
 #  For android:
 #    ADB           adb command, with options if needed (default: adb), which
 #                  may be the Windows adb.exe under WSL. The files on the
-#                  device are deleted at the end
+#                  device are deleted at the end. For x86_64 without ADB,
+#                  static executables run on the host, an x86_64 Linux
+#    ANDROID_ABI   arm64-v8a (default), armeabi-v7a or x86_64
 #    ANDROID_API   API level (default: 29)
 #    RTS           runtime, as an absolute path (default: the one "make
 #                  android" makes)
@@ -34,7 +36,7 @@ fi
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 failed=0 xpassed=0
-builder=(llvm-gnatmake) cargs=() largs=() args=()
+builder=(llvm-gnatmake) cargs=() largs=() args=() device=false
 
 #  On x86, an invalid integer division must raise an exception
 case $target,$(uname -m) in
@@ -55,37 +57,51 @@ case $target in
   native) ;;
   gcc) builder=(gnatmake) ;;
   android)
-    triple=aarch64-linux-android${ANDROID_API:-29}
-    rts=${RTS:-$here/../../llvm-interface/lib/gnat-llvm/aarch64-linux-android/rts-android}
+    case ${ANDROID_ABI:-arm64-v8a} in
+      arm64-v8a)   triple=aarch64-linux-android ;;
+      armeabi-v7a) triple=armv7a-linux-androideabi ;;
+      x86_64)      triple=x86_64-linux-android args=(division-traps) ;;
+      *) echo "error: ANDROID_ABI=$ANDROID_ABI: use arm64-v8a, armeabi-v7a" \
+              "or x86_64" >&2
+         exit 1 ;;
+    esac
+    rts=${RTS:-$here/../../llvm-interface/lib/gnat-llvm/$triple/rts-android}
+    strip=$bin/../libexec/gnat-llvm/$triple/bin/llvm-strip
+    triple+=${ANDROID_API:-29}
     builder+=(--RTS="$rts")
     cargs=(--target=$triple)
     largs=(--target=$triple)
-    read -r -a adb <<< "${ADB:-adb}"
-    device_dir=/data/local/tmp/gnat-llvm-signal
-    helper=$bin/../libexec/gnat-llvm/aarch64-linux-android/bin/llvm-helper
-    strip=$(dirname "$(readlink -f "$helper")")/llvm-strip
-    free=$("${adb[@]}" shell df -k /data/local/tmp < /dev/null |
-           awk 'END { print int($4 / 1024) }')
-    if [ "$free" -lt 1536 ]; then
-      echo "error: only $free MB free on the device, or no device" >&2
-      exit 1
-    fi
-    trap device_cleanup EXIT
-    "${adb[@]}" shell mkdir -p $device_dir < /dev/null || exit 1 ;;
+    if [ -z "${ADB:-}" ] &&
+       [ "${ANDROID_ABI:-} $(uname -s -m)" = "x86_64 Linux x86_64" ]; then
+      largs+=(-static)
+    else
+      device=true
+      read -r -a adb <<< "${ADB:-adb}"
+      device_dir=/data/local/tmp/gnat-llvm-signal
+      free=$("${adb[@]}" shell df -k /data/local/tmp < /dev/null |
+             awk 'END { print int($4 / 1024) }')
+      if [ "$free" -lt 1536 ]; then
+        echo "error: only $free MB free on the device, or no device" >&2
+        exit 1
+      fi
+      trap device_cleanup EXIT
+      "${adb[@]}" shell mkdir -p $device_dir < /dev/null || exit 1
+    fi ;;
   *) echo "usage: run.sh [native|android|gcc]" >&2; exit 1 ;;
 esac
 [ $target = gcc ] || export PATH=$bin:$PATH
 
 #  run EXE: run it on the target
 run () {
-  if [ $target = android ]; then
+  if $device; then
     local src=$out/stripped/$1
     mkdir -p "$out/stripped"
     "$strip" -o "$src" "$out/$1" || return 1
     case ${adb[0]} in *.exe) src=$(wslpath -w "$src") ;; esac
     "${adb[@]}" push "$src" $device_dir/ > /dev/null < /dev/null &&
       timeout 120 "${adb[@]}" shell \
-        "cd $device_dir && chmod 755 $1 && ./$1" < /dev/null | tr -d '\r'
+        "cd $device_dir && chmod 755 $1 && ./$1 ${args[*]}" < /dev/null |
+      tr -d '\r'
   else
     timeout 120 "$out/$1" "${args[@]}"
   fi

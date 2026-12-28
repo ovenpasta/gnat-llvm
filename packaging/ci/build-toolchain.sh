@@ -9,14 +9,17 @@
 #              bb-runtimes, and create the symlinks llvm-interface expects
 #    compiler  build llvm-gnat1 / llvm-gcc / tools and the native runtime
 #    wasm      build all wasm32 runtimes (needs EMCC, WASI_SYSROOT)
+#    android   build the Android runtimes (needs ANDROID_NDK)
 #
 #  Environment:
-#    LLVM_PREFIX          static LLVM install (required for compiler, wasm)
+#    LLVM_PREFIX          static LLVM install (required for all but sources)
 #    GCC_TAG              default releases/gcc-16.1.0
 #    ADAWEBPACK_REPO/REF  default ovenpasta/adawebpack master
 #    BB_RUNTIMES_REPO/REF default ovenpasta/bb-runtimes gnat-fsf-15
 #    EMCC                 emcc driver (wasm step)
 #    WASI_SYSROOT         wasi-libc sysroot (wasm step)
+#    ANDROID_NDK          Android NDK, r30 (android step)
+#    ANDROID_ABIS         default "arm64-v8a armeabi-v7a x86_64"
 #    JOBS                 parallel jobs
 
 set -eu
@@ -44,7 +47,8 @@ step_sources () {
             gcc-16-android-aarch64-signal-pc gcc-16-arm-clang-unwind-h \
             gcc-16-android-exetim-librt gcc-16-android-sysdep \
             gcc-16-arm-clang-raise-gcc gcc-16-android-arm-dorepr \
-            gcc-16-android-abort-signal gcc-16-foreign-thread-tasks; do
+            gcc-16-android-abort-signal gcc-16-android-x86_64 \
+            gcc-16-foreign-thread-tasks; do
       git -C "$LI/gcc" apply "$LI/patches/$p.patch"
    done
    ln -sfn gcc/gcc/ada "$LI/gnat_src"
@@ -102,6 +106,14 @@ step_wasm () {
    llvm_make -o build -o setup EMCC="$EMCC" \
      LLVM_RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" \
      wasm wasm-emcc
+}
+
+step_android () {
+   : "${ANDROID_NDK:?}"
+   #  No debug information, as in the native runtime: it triples the size
+   for abi in ${ANDROID_ABIS:-arm64-v8a armeabi-v7a x86_64}; do
+      llvm_make -o build -o setup ANDROID_ABI="$abi" ANDROID_CFLAGS=-O2 android
+   done
 }
 
 for s in "$@"; do

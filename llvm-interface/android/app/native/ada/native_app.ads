@@ -1,3 +1,5 @@
+--  SPDX-License-Identifier: Apache-2.0
+
 --  What this example needs of the NDK: android_native_app_glue.h,
 --  native_activity.h, native_window.h, input.h and looper.h
 

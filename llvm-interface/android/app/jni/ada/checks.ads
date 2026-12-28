@@ -1,3 +1,5 @@
+--  SPDX-License-Identifier: Apache-2.0
+
 --  What the self-test of the app checks on the Ada side
 
 package Checks is

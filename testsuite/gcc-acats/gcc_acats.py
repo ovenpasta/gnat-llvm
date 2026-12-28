@@ -12,7 +12,7 @@ Targets:
   emcc    llvm-gnatmake for wasm32 with an Emscripten runtime, linked by
           emcc and run under node
   android llvm-gnatmake for Android, run on a device through adb, a batch of
-          tests at a time
+          tests at a time, or for x86_64 on this host with --on-host
   gcc     the GNAT (GCC) found in PATH.  This is the control: what fails
           here is the fault of the test or of this script, not of GNAT LLVM
 
@@ -71,7 +71,8 @@ NOT_IN_RUNTIME = re.compile(
     r'|".*" is not a predefined library unit)')
 
 # The ABIs, by architecture of the runtime's target
-ANDROID_ABIS = {"aarch64": "arm64-v8a", "armv7a": "armeabi-v7a"}
+ANDROID_ABIS = {"aarch64": "arm64-v8a", "armv7a": "armeabi-v7a",
+                "x86_64": "x86_64"}
 
 # Tests that measure time, which run with nothing else running on the device
 RUN_ALONE = {"c394001"}
@@ -436,11 +437,15 @@ class Toolchain:
             self.cc_args = [triple]
             self.compile_args.append(triple)
             self.link_args = [triple]
-            #  The NDK's, next to the clang that links
-            helper = args.bindir.resolve().parent / "libexec/gnat-llvm" \
-                / rts.parent.name / "bin/llvm-helper"
-            self.clang = helper.resolve()
-            self.strip = self.clang.parent / "llvm-strip"
+            if args.on_host:
+                if self.abi != "x86_64":
+                    sys.exit(f"error: --on-host is for x86_64, not {self.abi}")
+                self.link_args.append("-static")
+            #  The NDK's
+            tools = args.bindir.resolve().parent / "libexec/gnat-llvm" \
+                / rts.parent.name / "bin"
+            self.clang = tools / "llvm-helper"
+            self.strip = tools / "llvm-strip"
             if not self.strip.exists():
                 sys.exit(f"error: no {self.strip}")
             self.make_args = [f"--RTS={rts}"]
@@ -722,14 +727,20 @@ class Suite:
         results = []
         outputs = self.device.run(groups)
         for program in (p for g in groups for p in g):
-            program.stripped.unlink()
             status, out = outputs[program.name]
-            with open(program.log, "a", encoding="latin-1") as f:
-                f.write(f"$ {program.exe.name} (on the device)\n{out}")
-                f.write("[timeout]\n" if status is None
-                        else f"[exit {status}]\n")
-            results.append((program.name, self.classify(
-                status, out, program.name in MUST_RAISE)))
+            for left in reversed(range(
+                    FLAKY_TRIES if program.name in FLAKY else 1)):
+                with open(program.log, "a", encoding="latin-1") as f:
+                    f.write(f"$ {program.exe.name} (on the device)\n{out}")
+                    f.write("[timeout]\n" if status is None
+                            else f"[exit {status}]\n")
+                outcome = self.classify(status, out,
+                                        program.name in MUST_RAISE)
+                if outcome != "FAIL" or not left:
+                    break
+                status, out = self.device.run([[program]])[program.name]
+            program.stripped.unlink()
+            results.append((program.name, outcome))
             self.clean_test(program.chapter, program.name)
         return results
 
@@ -833,6 +844,10 @@ def main():
                         default=int(os.environ.get("ANDROID_API", 29)),
                         help="API level to build for, for target android "
                         "(default: $ANDROID_API, or 29)")
+    parser.add_argument("--on-host", action="store_true",
+                        help="for target android with an x86_64 runtime: run "
+                        "static executables here, on x86_64 Linux, and not on "
+                        "a device")
     parser.add_argument("--device-jobs", type=int, default=4,
                         help="tests to run at a time on the device "
                         "(default: 4)")
@@ -869,7 +884,7 @@ def main():
         sys.exit(f"error: {tools.runner[0]} not in PATH")
 
     device = None
-    if args.target == "android":
+    if args.target == "android" and not args.on_host:
         #  Clean the device when stopped by a signal too, but not by one that
         #  is ignored, as nohup does with SIGHUP
         for number in (signal.SIGTERM, signal.SIGHUP):

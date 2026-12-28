@@ -1,3 +1,5 @@
+--  SPDX-License-Identifier: Apache-2.0
+
 package body Native_App is
 
    pragma Linker_Options ("-landroid");

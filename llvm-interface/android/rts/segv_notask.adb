@@ -1,4 +1,4 @@
---  Android runtime check (ANDROID.md, Phase 2): a null dereference turned
+--  Android runtime check (ANDROID.md): a null dereference turned
 --  into Storage_Error without tasking, so through init.c's handler (on its
 --  alternate signal stack), not s-intman's. Prints "done" at the end.
 
