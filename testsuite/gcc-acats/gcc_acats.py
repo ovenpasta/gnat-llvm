@@ -76,6 +76,12 @@ ANDROID_ABIS = {"aarch64": "arm64-v8a", "armv7a": "armeabi-v7a"}
 # Tests that measure time, which run with nothing else running on the device
 RUN_ALONE = {"c394001"}
 
+# Tests that fail now and then on a busy host, with GCC's GNAT too: c394001
+# expects an aborted task to be terminated within a millisecond. Such a failure
+# only counts if it happens this many times in a row.
+FLAKY = {"c394001"}
+FLAKY_TRIES = 5
+
 SOURCE_SUFFIXES = (".a", ".ada", ".adt", ".am", ".dep")
 
 # Outcomes, and whether they count as a success
@@ -684,9 +690,12 @@ class Suite:
         for chapter, name in group:
             outcome, program = self.build_test(chapter, name)
             if program:
-                status, out = run([*self.tools.runner, program.exe], rundir,
-                                  program.log, self.timeout)
-                outcome = self.classify(status, out, name in MUST_RAISE)
+                for _ in range(FLAKY_TRIES if name in FLAKY else 1):
+                    status, out = run([*self.tools.runner, program.exe],
+                                      rundir, program.log, self.timeout)
+                    outcome = self.classify(status, out, name in MUST_RAISE)
+                    if outcome != "FAIL":
+                        break
             results.append((name, outcome))
             self.clean_test(chapter, name)
         shutil.rmtree(rundir, ignore_errors=True)

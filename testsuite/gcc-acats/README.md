@@ -81,3 +81,7 @@ A test fails if it reports a failure or no result, or if it exits with an error
 or hangs even after reporting success (`BADEXIT`, `TIMEOUT`). Three tests,
 listed in `MUST_RAISE`, must instead end with an unhandled exception, shown in
 the output. The exit status is 1 if any test fails.
+
+`c394001` expects an aborted task to be terminated within a millisecond, and
+fails now and then on a busy machine, with GCC's GNAT too. On the host, it only
+counts as failed after five failures in a row (`FLAKY`).

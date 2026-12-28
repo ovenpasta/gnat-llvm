@@ -9,7 +9,7 @@
 #  Environment:
 #    GNAT_LLVM     directory with llvm-gnatmake (default:
 #                  ../../llvm-interface/bin)
-#    CC            C compiler (default: cc)
+#    CC            C compiler (default: gcc, as GNAT has it)
 #
 #  Exit status: 0 if every test passed
 
@@ -25,7 +25,7 @@ out=$(mktemp -d) || exit 1
 trap 'rm -rf "${out:?}"' EXIT
 cd "$out" || exit 1
 
-"${CC:-cc}" -c -O2 -pthread "$here/start.c" &&
+"${CC:-gcc}" -c -O2 -pthread "$here/start.c" &&
   "$gnatmake" -q -O2 -gnatwa -I"$here" foreign_check.adb -largs start.o ||
   { echo "FAIL: build"; exit 1; }
 
