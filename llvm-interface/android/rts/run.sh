@@ -37,7 +37,8 @@
 #                  From WSL with the device on Windows, use the Windows
 #                  adb.exe: the files are then staged in a Windows directory
 #                  (ADB_STAGE, default %TEMP%\gnat-llvm-rts) and pushed from
-#                  there. If no device answers, that is a FAIL.
+#                  there. If no device answers, that is a FAIL. The files
+#                  on the device are deleted at the end.
 #    OUT           build directory (default: a new temporary directory)
 #
 #  Exit status: 0 if every run passed, 1 if any build or run failed (or
@@ -97,10 +98,15 @@ export PATH=$gnat_llvm:$PATH
 #  output in LOG, and check that it exits with STATUS and that its output
 #  has a line matching PATTERN
 run_check () {
-  local what=$1 log=$2 status=$3 pattern=$4 st
+  local what=$1 log=$2 status=$3 pattern=$4 st try
   shift 4
-  timeout 60 "$@" > "$log" 2>&1
-  st=$?
+  for try in 1 2 3 4; do
+    timeout 60 "$@" > "$log" 2>&1
+    st=$?
+    #  WSL may fail to start adb.exe when the host is busy
+    grep -q "UtilAcceptVsock" "$log" || break
+    sleep 2
+  done
   tr -d '\r' < "$log" > "$log.tmp" && mv "$log.tmp" "$log"
   cat "$log"
   if [ "$st" = "$status" ] && grep -q -- "$pattern" "$log"; then
@@ -143,6 +149,18 @@ run_all () {
   esac
 }
 
+#  Delete what the runs left on the device, and the staging directory if it
+#  is empty: ADB_STAGE may have files of the user
+device_cleanup () {
+  local try
+  [ -n "$stage" ] && rmdir "$stage" 2> /dev/null
+  for try in 1 2 3 4; do
+    timeout 30 "${adb_cmd[@]}" shell rm -rf $device_dir < /dev/null && return
+    sleep 2
+  done
+  echo "warning: could not delete $device_dir on the device" >&2
+}
+
 #  Device setup: the ABIs it supports, and for a Windows adb.exe, a staging
 #  directory it can read
 device_abis= stage= adb_cmd=()
@@ -170,17 +188,34 @@ if [ -n "$adb" ]; then
         fi
         mkdir -p "$stage" || die "cannot create staging directory $stage" ;;
     esac
+    free=$("${adb_cmd[@]}" shell df -k /data/local/tmp |
+           awk 'END { print int($4 / 1024) }')
+    [ "$free" -ge 1536 ] ||
+      die "only $free MB free on the device, and this needs 1536 MB"
+    trap device_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
     "${adb_cmd[@]}" shell mkdir -p $device_dir
   fi
 fi
 
-#  Push $1 to the device
+#  Push $1 to the device, without its debug information
 push () {
-  local src=$1
+  local src=$out/stripped/$(basename "$1")
+  mkdir -p "$out/stripped"
+  "$ndkbin/llvm-strip" -o "$src" "$1" || return 1
   if [ -n "$stage" ]; then
     cp "$src" "$stage/" && src=$(wslpath -w "$stage/$(basename "$1")")
   fi
-  timeout 60 "${adb_cmd[@]}" push "$src" $device_dir/ > /dev/null
+  local try status
+  for try in 1 2 3 4; do
+    timeout 60 "${adb_cmd[@]}" push "$src" $device_dir/ > /dev/null
+    status=$?
+    [ $status = 0 ] && break
+    sleep 2
+  done
+  [ -z "$stage" ] || rm -f "$stage/$(basename "$1")"
+  return $status
 }
 
 if [ -n "$qemu_dir" ]; then qemu=$qemu_dir/$qemu_name
@@ -243,7 +278,8 @@ else
 fi
 
 #  ELF checks: PIE or static, for Android, LOAD segments aligned to the
-#  ABI's largest page size (16 KB for arm64-v8a, 4 KB for armeabi-v7a);
+#  ABI's largest page size (16 KB for arm64-v8a, 4 KB for armeabi-v7a),
+#  TLS segment aligned to 8 words, as bionic requires of executables;
 #  the shared runtime's libraries needed, no run path
 lib_version=$(cd "$rts/adalib" && ls libgnat-*.so 2> /dev/null |
               sed -n 's/^libgnat-\(.*\)\.so$/\1/p' | head -1)
@@ -258,6 +294,9 @@ for exe in "${exes[@]}"; do
   esac
   for a in $(awk '$1 == "LOAD" { print $NF }' $exe.elf); do
     [ $((a)) -ge $((page)) ] && [ $((a % page)) -eq 0 ] || ok=false
+  done
+  for a in $(awk '$1 == "TLS" { print $NF }' $exe.elf); do
+    [ $((a)) -ge $((8 * ptr)) ] || ok=false
   done
   case $exe in
     *_shared)

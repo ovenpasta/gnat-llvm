@@ -12,7 +12,8 @@
 #                  end)
 #  For android:
 #    ADB           adb command, with options if needed (default: adb), which
-#                  may be the Windows adb.exe under WSL
+#                  may be the Windows adb.exe under WSL. The files on the
+#                  device are deleted at the end
 #    ANDROID_API   API level (default: 29)
 #    RTS           runtime, as an absolute path (default: the one "make
 #                  android" makes)
@@ -30,6 +31,8 @@ else
   out=$(mktemp -d) || exit 1
   trap 'rm -rf "$out"' EXIT
 fi
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 failed=0 xpassed=0
 builder=(llvm-gnatmake) cargs=() largs=() args=()
 
@@ -37,6 +40,16 @@ builder=(llvm-gnatmake) cargs=() largs=() args=()
 case $target,$(uname -m) in
   native,x86_64 | native,i?86 | gcc,x86_64 | gcc,i?86) args=(division-traps) ;;
 esac
+
+device_cleanup () {
+  [ -n "${OUT:-}" ] || rm -rf "$out"
+  local try
+  for try in 1 2 3 4; do
+    "${adb[@]}" shell rm -rf $device_dir < /dev/null && return
+    sleep 2
+  done
+  echo "warning: could not delete $device_dir on the device" >&2
+}
 
 case $target in
   native) ;;
@@ -49,6 +62,15 @@ case $target in
     largs=(--target=$triple)
     read -r -a adb <<< "${ADB:-adb}"
     device_dir=/data/local/tmp/gnat-llvm-signal
+    helper=$bin/../libexec/gnat-llvm/aarch64-linux-android/bin/llvm-helper
+    strip=$(dirname "$(readlink -f "$helper")")/llvm-strip
+    free=$("${adb[@]}" shell df -k /data/local/tmp < /dev/null |
+           awk 'END { print int($4 / 1024) }')
+    if [ "$free" -lt 1536 ]; then
+      echo "error: only $free MB free on the device, or no device" >&2
+      exit 1
+    fi
+    trap device_cleanup EXIT
     "${adb[@]}" shell mkdir -p $device_dir < /dev/null || exit 1 ;;
   *) echo "usage: run.sh [native|android|gcc]" >&2; exit 1 ;;
 esac
@@ -57,7 +79,9 @@ esac
 #  run EXE: run it on the target
 run () {
   if [ $target = android ]; then
-    local src=$out/$1
+    local src=$out/stripped/$1
+    mkdir -p "$out/stripped"
+    "$strip" -o "$src" "$out/$1" || return 1
     case ${adb[0]} in *.exe) src=$(wslpath -w "$src") ;; esac
     "${adb[@]}" push "$src" $device_dir/ > /dev/null < /dev/null &&
       timeout 120 "${adb[@]}" shell \
@@ -81,8 +105,14 @@ check () {
       continue
     fi
 
-    run $main > "$log" 2>&1
-    local status=$?
+    local status try
+    for try in 1 2 3 4; do
+      run $main > "$log" 2>&1
+      status=$?
+      #  WSL may fail to start adb.exe when the host is busy
+      grep -q "UtilAcceptVsock" "$log" || break
+      sleep 2
+    done
     case $main in
       limit_*)
         if grep -q "^caught" "$log"; then

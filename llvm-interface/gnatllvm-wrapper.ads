@@ -755,6 +755,11 @@ package GNATLLVM.Wrapper is
    --  -1 to do as the target triple does by default, as Clang does (e.g.
    --  emulated TLS for Android before API level 29).
 
+   procedure Avoid_Broken_Fast_ISel (Target_Machine : Target_Machine_T)
+      with Import, Convention => C, External_Name => "Avoid_Broken_Fast_ISel";
+   --  Use the normal instruction selector at -O0 too for the targets whose
+   --  fast one miscompiles nested subprograms
+
    procedure Enable_Call_Graph_Section (Target_Machine : Target_Machine_T)
       with Import, Convention => C,
            External_Name => "Enable_Call_Graph_Section";

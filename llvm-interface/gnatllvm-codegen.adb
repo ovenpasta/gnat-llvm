@@ -938,6 +938,7 @@ package body GNATLLVM.Codegen is
 
       Dispose_Target_Machine_Options (TM_Options);
       Set_TLS_Options (Target_Machine, Emulated_TLS, TLS_Descriptors);
+      Avoid_Broken_Fast_ISel (Target_Machine);
 
       --  When native wasm EH is enabled, rebuild the target machine with the
       --  Wasm exception model so the codegen pipeline schedules WasmEHPrepare.

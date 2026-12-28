@@ -44,14 +44,22 @@ To build GNAT LLVM from sources, follow these steps:
       git -C llvm-interface/gcc apply ../patches/gcc-16-configurable-rts-library-finalization.patch
       git -C llvm-interface/gcc apply ../patches/gcc-16-android-aarch64-signal-pc.patch
       git -C llvm-interface/gcc apply ../patches/gcc-16-arm-clang-unwind-h.patch
+      git -C llvm-interface/gcc apply ../patches/gcc-16-android-exetim-librt.patch
+      git -C llvm-interface/gcc apply ../patches/gcc-16-android-sysdep.patch
+      git -C llvm-interface/gcc apply ../patches/gcc-16-arm-clang-raise-gcc.patch
+      git -C llvm-interface/gcc apply ../patches/gcc-16-android-arm-dorepr.patch
 
   The first is a `Repinfo` accessor patch needed by GNAT-LLVM generally; the
   next two enable the WebAssembly exception-handling runtimes, and the
   fourth makes the binder finalize library-level objects on them. The last
-  two are for the Android runtimes (see `llvm-interface/ANDROID.md`): one
+  six are for the Android runtimes (see `llvm-interface/ANDROID.md`): one
   makes exceptions raised from signals (such as a null dereference) work on
-  aarch64 Android, the other lets Clang compile `tracebak.c` for ARM EHABI
-  targets.
+  aarch64 Android, one lets Clang compile `tracebak.c` for ARM EHABI targets,
+  one lets programs that use `Ada.Execution_Time` link, as Android has no
+  `librt`, one makes `Ada.Calendar` know the local time zone and
+  `Get_Immediate` not wait for the end of a line, one makes exception
+  handlers work on ARM EHABI targets when Clang compiles `raise-gcc.c`, and
+  one keeps 32-bit Android from needing `fmaf` of the math library.
 
   then under non Windows systems:
 

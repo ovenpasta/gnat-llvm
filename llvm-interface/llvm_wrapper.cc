@@ -2398,6 +2398,23 @@ extern "C" void Set_TLS_Options(TargetMachine *TM, int EmulatedTLS,
       TLSDescriptors < 0 ? T.hasDefaultTLSDESC() : TLSDescriptors != 0;
 }
 
+// Don't use the fast instruction selector, which -O0 does by default, where
+// it is wrong for nested subprograms: ARM's takes a "nest" parameter, the
+// static link, from the next argument register instead of r12, where callers
+// put it (ARMFastISel::fastLowerArguments, LLVM 21).  This gives LLVM's own
+// option, unless the user did: TargetPassConfig derives the flags of the
+// target machine from it, whatever they are.
+extern "C" void Avoid_Broken_Fast_ISel(TargetMachine *TM) {
+  const Triple &T = TM->getTargetTriple();
+  if (!T.isARM() && !T.isThumb())
+    return;
+
+  auto &Options = cl::getRegisteredOptions();
+  auto It = Options.find("fast-isel");
+  if (It != Options.end() && It->second->getNumOccurrences() == 0)
+    It->second->addOccurrence(0, "fast-isel", "false");
+}
+
 extern "C" void Enable_Call_Graph_Section(TargetMachine *TM) {
 #ifdef GNAT_LLVM_HAVE_EMIT_CALL_GRAPH_SECTION
   TM->Options.EmitCallGraphSection = 1;

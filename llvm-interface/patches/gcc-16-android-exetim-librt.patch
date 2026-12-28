@@ -1,0 +1,17 @@
+diff --git a/gcc/ada/libgnarl/a-exetim__posix.adb b/gcc/ada/libgnarl/a-exetim__posix.adb
+index 3d0f360fb..d4dfabacf 100644
+--- a/gcc/ada/libgnarl/a-exetim__posix.adb
++++ b/gcc/ada/libgnarl/a-exetim__posix.adb
+@@ -43,9 +43,9 @@ with Interfaces.C; use Interfaces.C;
+ 
+ package body Ada.Execution_Time is
+ 
+-   pragma Linker_Options ("-lrt");
+-   --  POSIX.1b Realtime Extensions library. Needed to have access to function
+-   --  clock_gettime.
++   --  Function clock_gettime may be in the POSIX.1b Realtime Extensions
++   --  library (-lrt). System.OS_Interface has the pragma Linker_Options for
++   --  the targets that have such a library; Android doesn't.
+ 
+    ---------
+    -- "+" --

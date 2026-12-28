@@ -1,11 +1,13 @@
 # Android Target: Investigation and Plan
 
-Status: **Phase 2 done** for arm64-v8a, including the runs on a device
-(December 2026): `make android` builds a full runtime, and Ada programs
-using it, tasking and signal-raised exceptions included, run on a device.
+Status: **Phases 1 to 3 done** for arm64-v8a (December 2026): `make android`
+builds a full runtime, Ada programs using it, tasking and signal-raised
+exceptions included, run on a device, and all of ACATS has the same results
+there as natively on x86_64.
 (As everywhere with GNAT-LLVM, an exception raised from a signal is only
 caught by a handler in a calling subprogram: see "Phase 2 status".) See
-"Phase 1 status", "Phase 2 status" and "Test environment" below.
+"Phase 1 status", "Phase 2 status", "Phase 3 status" and "Test environment"
+below.
 
 This document records what it takes to make GNAT-LLVM produce Ada code that
 runs on Android, what already exists, and a phased plan to get there. It also
@@ -23,11 +25,10 @@ commercial product) for comparison.
 - LLVM already handles the Android target (code generation, PIE, TLS
   defaults), and the NDK's clang supplies bionic, the unwinder and the linker.
 - What was missing was mostly **build glue in this repository** (done in
-  Phase 2, with two small runtime patches and one code generation fix) and
-  an on-device test loop (`android/smoke/run.sh`, `android/rts/run.sh`).
-  Still missing: the **app-integration story** (JNI or NativeActivity,
-  packaging into an APK), a testsuite runner for ACATS, and 32-bit ARM
-  exceptions. The TLS defaults (gap 6) are fixed.
+  Phases 2 and 3, with a few small runtime patches and code generation fixes)
+  and an on-device test loop (`android/run.sh`, and ACATS). Still missing:
+  the **app-integration story** (JNI or NativeActivity, packaging into an
+  APK). The TLS defaults (gap 6) are fixed.
 - No ready-made open-source Ada toolchain for Android exists today. The
   community efforts (GNATDroid/GNAT-AUX, the `ids1024/ada-android` Docker
   image, the `gcc_termux` GNAT packages) are all 5 or more years old. AdaCore
@@ -119,7 +120,7 @@ the wrong OS interface.
 
 Gaps 1 to 5 are closed by Phase 2; several turned out different from the
 above, and Phase 2 found more (signal-raised exceptions, copy relocations,
-the link helper): see "Phase 2 status".
+the link helper): see "Phase 2 status". Gap 8 is closed by Phase 3.
 
 ## Plan
 
@@ -404,8 +405,8 @@ Found in Phase 2:
 - **qemu-aarch64** (10.0) can't run signal-raised exceptions, with or
   without tasking: the handler faults again and again while unwinding
   (`qemu -strace` shows the same `SIGSEGV` repeated) and scudo runs out of
-  memory. Not investigated, since the device runs them; the qemu runs
-  leave the null dereferences out.
+  memory. The cause is in qemu (Phase 3 status); the qemu runs leave the
+  null dereferences out.
 - **Run path.** gnatlink gives an executable linked with the shared
   runtime (`-bargs -shared`) a `RUNPATH` with this host's `adalib`; use
   `llvm-gnatmake -R` to leave it out. gprbuild added one to every
@@ -426,11 +427,8 @@ Found in Phase 2:
   device, `hello` (PIE, static, gprbuild) and the unhandled-exception run
   work, but **a handled exception isn't found**: an explicit `raise` in a
   block with a handler ends in the last-chance handler, and `rts_check`
-  crashes (status 139) or hangs (shared runtime). The objects have
-  `.ARM.exidx`/`.ARM.extab` with `__gnat_personality_v0`, so the problem
-  is in the ARM EHABI personality (`raise-gcc.c` built by Clang, against
-  the NDK's libunwind) or in what it is given; that needs a debugger on
-  the device, so it is left for Phase 5, where armeabi-v7a is anyway.
+  crashes (status 139) or hangs (shared runtime). Solved in Phase 3, see
+  there.
 
 Verified with `android/rts/run.sh` (see "Test environment"), device
 attached, at `-O2` (the default) and `-O0` (`ADAFLAGS=-O0`), and with API
@@ -503,6 +501,119 @@ Run on a real arm64 device or an arm64 emulator image, through `adb shell`:
 **Done when:** the ACATS pass rate on a device is close to native
 `aarch64-linux-gnu`, with the remaining failures understood.
 
+#### Phase 3 status
+
+Done for arm64-v8a, on the OnePlus 7T. **The "done when" is met**: no ACATS
+test fails, and each of the 2578 has the outcome it has natively on x86_64
+(there is no `aarch64-linux-gnu` run to compare with). armeabi-v7a, which was
+left for Phase 5, now has the same results.
+
+**ACATS** (`testsuite/gcc-acats/gcc_acats.py --target android`, see its
+README), at `-O2`, with PIE executables and the static runtime:
+
+| Target | PASS | NA | TENTATIVE | Other | Time |
+|--------|------|----|-----------|-------|------|
+| x86_64-linux, native | 2535 | 31 | 12 | 0 | |
+| arm64-v8a, on the device | 2535 | 31 | 12 | 0 | 6 min 18 s |
+| armeabi-v7a, on the device | 2535 | 31 | 12 | 0 | 13 min, on a busy host |
+
+The times include the builds, 9 at a time. For armeabi-v7a, 64 of the tests
+were run again after the last fix below, not the whole suite.
+
+On arm64-v8a the output is the same too, but for dates and four tests:
+
+- `cxah001` counts the environment variables, `cxaj001` prints the locale
+  (country `ZZ` and language `und` on Android: `locales.c` asks `setlocale`,
+  and bionic has no locales with a country and a language of the user).
+- `cxg2001` and `cxg2011` say that `Long_Long_Float` has 15 digits, not 18.
+
+`c94020a` may print a line more or less: it aborts a task that may or may not
+have started.
+
+**Runtime checks** (`android/checks/`): programs that check their own results
+and are also built natively, as their output must be the same on both. All pass
+on the device:
+
+| Program | What it checks |
+|---------|----------------|
+| `os_check` | `GNAT.OS_Lib` (files, temporary files, spawn), `Ada.Directories`, command line, environment, Text, Direct, Sequential and Stream I/O |
+| `time_check` | `Ada.Calendar` and its children in 4 time zones, `Ada.Real_Time`, timing events, execution time |
+| `socket_check` | `GNAT.Sockets`: name lookup, TCP over IPv4 and IPv6, UDP, timeouts, selectors |
+| `tasking_check` | entry calls of each kind, abort, transfer of control, termination handlers, priorities, interrupts, stack overflow in tasks (`-fstack-check`), a large stack, 500 tasks at a time and 2000 in turn, barriers |
+| `final_check` | finalization at the end of the program: normal, with an unhandled exception, and with `OS_Exit` |
+| `number_check` | `Long_Long_Float`, floating-point I/O, elementary functions, wide text and UTF-8 |
+| `int128_check` | 128-bit integers and decimals (not on armeabi-v7a), big integers |
+
+**ELF properties**: all 2578 ACATS executables have 16 KB aligned `LOAD`
+segments and a 64-byte aligned `PT_TLS`. `android/rts/run.sh` now checks the
+latter as well.
+
+Found and fixed:
+
+- **Time zones**: `Ada.Calendar` took every time as UTC, since `sysdep.c`
+  undefines `__linux__` for Android, and then has no code for it. For the same
+  reason, `Get_Immediate` on a terminal waited for the end of the line.
+  `patches/gcc-16-android-sysdep.patch`.
+- **`Ada.Execution_Time`** didn't link: it asks for `-lrt`, which bionic
+  doesn't have (its functions are in libc).
+  `patches/gcc-16-android-exetim-librt.patch`.
+- **armeabi-v7a exceptions**, three causes. The runtime checks now pass there
+  too, exceptions raised from signals included.
+  - Clang's `unwind.h` doesn't define `__ARM_EABI_UNWINDER__`, as GCC's does,
+    so `raise-gcc.c` had the personality routine of the other ABI, with other
+    parameters. Defining it also took reading the type table as
+    `R_ARM_TARGET2` has it (offsets of pointers, while LLVM says absolute
+    addresses). `patches/gcc-16-arm-clang-raise-gcc.patch`.
+  - The stop function of a forced unwind, used for unhandled exceptions, gets
+    the exception class as a pointer from the NDK's libunwind, but
+    `unwind.h` says a 64-bit integer. Same patch. LLVM's libunwind has had
+    this since LLVM 14, and no forced unwinding for ARM before; only NDK r30
+    was tested.
+  - LLVM's fast instruction selector for ARM, the default at `-O0`, looks for
+    the static link of a nested subprogram in the wrong register. The runtime
+    has `a-except` at `-O0`, and crashed there. `Avoid_Broken_Fast_ISel`
+    (`llvm_wrapper.cc`) turns that selector off for ARM targets. It is a bug
+    to report to LLVM: `ARMFastISel::fastLowerArguments` doesn't check for
+    `nest`.
+- **armeabi-v7a floating-point I/O** didn't link unless the program used the
+  math library: `Makefile.rtl` gave it the `System.Double_Real` for processors
+  with a fused multiply-add, and ARMv7 needs `fmaf` for that.
+  `patches/gcc-16-android-arm-dorepr.patch`.
+
+Known differences and limits:
+
+- `Long_Long_Float` is `Long_Float` (`a-nallfl__wraplf`).
+- `select ... then abort` only interrupts a computation at an abort completion
+  point, such as `delay 0.0`. That is GNAT's rule for every target with this
+  exception model.
+- With `-fstack-check`, GNAT-LLVM raises `Storage_Error` for an object of more
+  than 2.5 MB on the stack, on every target.
+- **qemu-aarch64 and `SIGSEGV`**: the fault is in the unwinder. The vDSO that
+  qemu gives the program has the signal trampoline, but no unwind entry for
+  it, and its `.eh_frame` doesn't end with a terminator. LLVM's libunwind looks
+  for an entry past the end, and that is the fault that repeats. Nothing to fix
+  here.
+
+To run everything but ACATS (about 2.5 minutes), and then ACATS:
+
+    export ADB="/mnt/c/Android/platform-tools/adb.exe -s SERIAL"
+    llvm-interface/android/run.sh
+    testsuite/gcc-acats/gcc_acats.py --target android
+
+The scripts need 1.5 GB free on the device, use at most 300 MB of it, and
+delete what they put there, also when they fail or are interrupted. Interrupted
+by a signal, they may take a while, as the current step ends first.
+
+A 32-bit static executable can run on a host with a large `pid_max`, in a PID
+namespace where process numbers are small. That is a way to debug one with
+`qemu-arm -g PORT` and the NDK's `lldb.sh`. Start it with an executable script
+`q.sh`:
+
+    #!/bin/bash
+    #  pidmax is a file with 32768 in it
+    exec unshare -Urmpf --mount-proc bash -c \
+      'mount --bind "$PWD/pidmax" /proc/sys/kernel/pid_max && exec qemu-arm "$@"' x "$@"
+
 ### Phase 4: Using Ada in an Android app (M)
 
 Android apps have no Ada `main`: the Ada code is a **standalone encapsulated
@@ -535,9 +646,8 @@ unhandled Ada exception shows up in `adb logcat`.
   practical**: GitHub's x86_64 runners can run an x86_64 Android emulator
   with KVM, while arm64 images on x86 hosts are slow or unsupported.
 - **armeabi-v7a**: already in `Makefile.rtl` with ARM EHABI. GNAT-LLVM's
-  EHABI path is untested, so treat it as lower priority (Play doesn't require
-  32-bit). Phase 2 status: the runtime builds and simple programs run, but
-  handled exceptions don't work yet.
+  EHABI path is little tested, so treat it as lower priority (Play doesn't
+  require 32-bit). Phase 3 status: exceptions work, and so do the runtime checks.
 - CI workflow: build the runtimes, run the Phase 3 smoke tests and ACATS in
   the emulator.
 - Release: ship `rts-android` runtimes in the release tarball and the Alire
@@ -666,6 +776,11 @@ With `ADB` set but no device answering, the run FAILs. Output, options and
 exit status otherwise work as for the smoke test. It takes about 20
 seconds.
 
+The Phase 3 checks, `android/checks/run.sh`, need `make android` and the native
+runtime, as they compare the two; `ANDROID_ABI=armeabi-v7a` works there too.
+`android/run.sh` runs all the tests above and `testsuite/signal-exceptions`,
+and needs `ADB`.
+
 ## Risks and things to verify
 
 - **The upstream Android runtime is maintained against GCC-built GNAT
@@ -677,8 +792,8 @@ seconds.
 - **Signal-to-exception path**: on aarch64 it relies on the unwinder
   stepping through the kernel's signal frame, and needed a PC adjustment for
   LLVM's libunwind (Phase 2 status). On 32-bit ARM it depends on the CFI in
-  `sigtramp-android-asm.h` being read correctly by the NDK's libunwind
-  (untested: ARM exceptions don't work yet at all).
+  `sigtramp-android-asm.h` being read correctly by the NDK's libunwind, which
+  it is (Phase 3 status).
 - **Link-time runtime libraries** (`libclang_rt.builtins`, `libunwind.a`)
   live in the NDK clang's resource directory; linking with system clang 21
   instead of the NDK clang would need explicit paths. Use the NDK clang.

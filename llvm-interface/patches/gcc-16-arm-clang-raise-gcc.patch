@@ -1,0 +1,91 @@
+diff --git a/gcc/ada/raise-gcc.c b/gcc/ada/raise-gcc.c
+index 4bb5c17..610945e 100644
+--- a/gcc/ada/raise-gcc.c
++++ b/gcc/ada/raise-gcc.c
+@@ -122,6 +122,20 @@
+ # include "unwind.h"
+ #endif
+ 
++#if defined (__clang__) && defined (__arm__) \
++    && !defined (__ARM_EABI_UNWINDER__) \
++    && !defined (__USING_SJLJ_EXCEPTIONS__) && !defined (__ARM_DWARF_EH__) \
++    && !defined (__SEH__)
++/* Clang's unwind.h is for the ARM EH ABI too under these conditions, but it
++   doesn't define what GCC's does.  Without the first of these macros, the
++   personality routine would have the parameters of the other ABI.  */
++#define __ARM_EABI_UNWINDER__ 1
++#define UNWIND_STACK_REG 13
++#define UNWIND_POINTER_REG 12
++extern _Unwind_Reason_Code
++__gnu_unwind_frame (struct _Unwind_Exception *, struct _Unwind_Context *);
++#endif
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -720,6 +734,14 @@ get_region_description_for (_Unwind_Context *uw_context,
+ 
+   /* Find @TType, the base of the handler and exception spec type data.  */
+   region->ttype_encoding = *p++;
++#if defined (__ARM_EABI_UNWINDER__) && defined (__clang__) \
++    && (defined (__linux__) || defined (__ANDROID__))
++  /* The entries have R_ARM_TARGET2 relocations, which on these systems give
++     the offset of a pointer to the data.  LLVM says that they are absolute
++     addresses, and leaves it to the personality routine to know better.  */
++  if (region->ttype_encoding == DW_EH_PE_absptr)
++    region->ttype_encoding = DW_EH_PE_pcrel | DW_EH_PE_indirect;
++#endif
+   if (region->ttype_encoding != DW_EH_PE_omit)
+     {
+       p = read_uleb128 (p, &tmp);
+@@ -993,16 +1015,22 @@ extern struct Exception_Data Foreign_Exception;
+ 
+ /* Return true iff the exception class of EXCEPT is EC.  */
+ 
++#ifdef __ARM_EABI_UNWINDER__
++/* The class is an array of characters for GCC, and an integer with the same
++   bytes for Clang.  */
++static int
++exception_class_eq (const _Unwind_Exception *except, const char *ec)
++{
++  return memcmp (&except->exception_class, ec, 8) == 0;
++}
++#else
+ static int
+ exception_class_eq (const _Unwind_Exception *except,
+ 		    const _Unwind_Exception_Class ec)
+ {
+-#ifdef __ARM_EABI_UNWINDER__
+-  return memcmp (except->exception_class, ec, 8) == 0;
+-#else
+   return except->exception_class == ec;
+-#endif
+ }
++#endif
+ 
+ /* Return true iff the exception class in EXCEPT is a C++ exception.  */
+ bool
+@@ -1382,7 +1410,7 @@ extern void __gnat_notify_unhandled_exception (struct Exception_Occurrence *);
+ #define PERSONALITY_FUNCTION    __gnat_personality_v0
+ #endif
+ 
+-#if defined (__ARM_EABI_UNWINDER__) \
++#if defined (__ARM_EABI_UNWINDER__) && !defined (__clang__) \
+     && (defined (IN_RTS) || GCC_VERSION > 9000)
+ #define TARGET_ATTRIBUTE __attribute__((target ("general-regs-only")))
+ #else
+@@ -1633,7 +1661,14 @@ PERSONALITY_FUNCTION (_Unwind_State state,
+ _Unwind_Reason_Code
+ __gnat_cleanupunwind_handler (int version ATTRIBUTE_UNUSED,
+ 			      _Unwind_Action phases,
++#if defined (__ARM_EABI_UNWINDER__) && defined (__clang__)
++			      /* An array, so a pointer, for LLVM's unwinder,
++				 but an integer in Clang's unwind.h, which
++				 would shift the next parameters.  */
++			      const char *eclass ATTRIBUTE_UNUSED,
++#else
+ 			      _Unwind_Exception_Class eclass ATTRIBUTE_UNUSED,
++#endif
+ 			      struct _Unwind_Exception *exception,
+ 			      struct _Unwind_Context *context ATTRIBUTE_UNUSED,
+ 			      void *arg ATTRIBUTE_UNUSED)

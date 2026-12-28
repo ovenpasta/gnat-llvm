@@ -22,7 +22,8 @@
 #                  From WSL with the device on Windows, use the Windows
 #                  adb.exe: the files are then staged in a Windows directory
 #                  (ADB_STAGE, default %TEMP%\gnat-llvm-smoke) and pushed
-#                  from there.
+#                  from there. The files on the device are deleted at the
+#                  end.
 #    OUT           build directory (default: a new temporary directory)
 #
 #  Exit status: 0 if every run passed, 1 if any check or run failed, 2 if
@@ -68,8 +69,16 @@ die () { echo "error: $*" >&2; exit 1; }
 run_check () {
   local what=$1 log=$2
   shift 2
-  if "$@" 2>&1 | tr -d '\r' | tee "$log" &&
-     grep -q "^android smoke: PASS" "$log"; then
+  local try status
+  for try in 1 2 3 4; do
+    "$@" 2>&1 | tr -d '\r' > "$log"
+    status=$?
+    #  WSL may fail to start adb.exe when the host is busy
+    grep -q "UtilAcceptVsock" "$log" || break
+    sleep 2
+  done
+  cat "$log"
+  if [ $status = 0 ] && grep -q "^android smoke: PASS" "$log"; then
     pass "$what"
   else
     fail "$what"
@@ -82,6 +91,18 @@ qemu_for () {
   elif command -v "$q" > /dev/null; then command -v "$q"
   else echo "$HOME/android/qemu/usr/bin/$q"
   fi
+}
+
+#  Delete what the runs left on the device, and the staging directory if it
+#  is empty: ADB_STAGE may have files of the user
+device_cleanup () {
+  local try
+  [ -n "$stage" ] && rmdir "$stage" 2> /dev/null
+  for try in 1 2 3 4; do
+    timeout 30 "${adb_cmd[@]}" shell rm -rf $device_dir < /dev/null && return
+    sleep 2
+  done
+  echo "warning: could not delete $device_dir on the device" >&2
 }
 
 #  Device setup: the ABIs it supports, and for a Windows adb.exe, a staging
@@ -117,10 +138,27 @@ push () {
   if [ -n "$stage" ]; then
     cp "$src" "$stage/" && src=$(wslpath -w "$stage/$(basename "$1")")
   fi
-  "${adb_cmd[@]}" push "$src" $device_dir/ > /dev/null
+  local try status
+  for try in 1 2 3 4; do
+    "${adb_cmd[@]}" push "$src" $device_dir/ > /dev/null
+    status=$?
+    [ $status = 0 ] && break
+    sleep 2
+  done
+  [ -z "$stage" ] || rm -f "$stage/$(basename "$1")"
+  return $status
 }
 
-[ -n "$adb" ] && "${adb_cmd[@]}" shell mkdir -p $device_dir
+if [ -n "$adb" ]; then
+  free=$("${adb_cmd[@]}" shell df -k /data/local/tmp |
+           awk 'END { print int($4 / 1024) }')
+  [ "$free" -ge 1536 ] ||
+    die "only $free MB free on the device, and this needs 1536 MB"
+  trap device_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+  "${adb_cmd[@]}" shell mkdir -p $device_dir
+fi
 
 for arch in "${@:-aarch64}"; do
   case $arch in
@@ -202,7 +240,7 @@ for arch in "${@:-aarch64}"; do
       *,$abi,*)
         for exe in smoke_pie smoke_static; do
           name=smoke_${triple}_${exe#smoke_}
-          cp $exe "$name"
+          "$ndkbin/llvm-strip" -o "$name" $exe
           if push "$dir/$name"; then
             run_check "$triple $exe on device" $exe.device.out \
                       "${adb_cmd[@]}" shell \
