@@ -109,6 +109,14 @@ jobs:
         if: inputs.target == 'native' && !inputs.debug
         run: testsuite/signal-exceptions/run.sh
 
+      - name: Test tasks of foreign threads
+        if: inputs.target == 'native' && !inputs.debug
+        run: testsuite/foreign-threads/run.sh
+
+      - name: Test fixed compiler bugs
+        if: inputs.target == 'native' && !inputs.debug
+        run: testsuite/regressions/run.sh
+
       - name: Run ACATS
         run: |
           args=(--target "${{ inputs.target }}")
