@@ -1969,10 +1969,16 @@ package body GNATLLVM.Variables is
             --  subprograms. In PIC and PIE code, a dso_local variable is
             --  accessed PC-relatively, which cannot give a null address
             --  when the symbol stays undefined.
+            --
+            --  Nor for a thread-local variable that is only declared here:
+            --  there are no copy relocations for these, so one that is in a
+            --  shared library can't be accessed directly.
 
             if not DSO_Preemptable
               and then Get_Linkage (LLVM_Var) /= External_Weak_Linkage
               and then (not Is_Windows_Target or else Definition)
+              and then (Definition
+                          or else not Has_Pragma_Thread_Local_Storage (E))
               and then (not Is_Imported (E)
                           or else Reloc_Mode in Reloc_Static | Reloc_Default)
               and then (Definition

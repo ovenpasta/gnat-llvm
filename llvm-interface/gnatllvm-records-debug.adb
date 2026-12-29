@@ -718,6 +718,12 @@ package body GNATLLVM.Records.Debug is
 
    begin --  Start of processing for Convert_To_Dwarf_Expression
 
+      --  If we don't know the value, there's nothing to describe
+
+      if No (Expr) then
+         return No_Metadata_T;
+      end if;
+
       --  If the outermost value is an ordinary constant, just return a
       --  constant.  This results in cleaner DWARF.
 

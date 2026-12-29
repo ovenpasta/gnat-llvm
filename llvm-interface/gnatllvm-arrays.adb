@@ -92,7 +92,7 @@ package body GNATLLVM.Arrays is
    function To_Result (V : GL_Value) return BA_Data is
      (if   Is_A_Constant_Int (V)
       then (False, Related_Type (V), UI_From_GL_Value (V), No_Uint)
-      else No_BA)
+      else Unknown_BA (Related_Type (V)))
      with Pre => Is_Constant (V);
 
    --  We put the routines used to compute sizes into a generic so that we
@@ -152,9 +152,6 @@ package body GNATLLVM.Arrays is
       with function  Related_Type      (V : Result)   return GL_Type;
       with function  To_Result         (V : GL_Value) return Result;
    package Size is
-
-      function No      (V : Result) return Boolean is (V =  No_Result);
-      function Present (V : Result) return Boolean is (V /= No_Result);
 
       function Bounds_To_Length
         (Low, High : Result; Not_Superflat : Boolean := False) return Result;

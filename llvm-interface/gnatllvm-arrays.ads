@@ -223,7 +223,7 @@ package GNATLLVM.Arrays is
       Unused_V        : GL_Value;
       Unused_Max_Size : Boolean := False) return BA_Data
    is
-     (No_BA);
+     (Unknown_BA (Bitsize_GL_Type));
 
    function Get_Array_Type_Alignment (TE : Array_Kind_Id) return Nat;
    --  Like Get_Type_Alignment, but only for arrays and passed the GNAT type

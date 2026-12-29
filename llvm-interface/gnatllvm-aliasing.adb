@@ -234,6 +234,10 @@ package body GNATLLVM.Aliasing is
       Parent : Metadata_T) return Metadata_T;
    --  If TE is a small, constrained array, create metadata for it
 
+   function Get_Component_TBAA (GT : GL_Type) return Metadata_T
+     with Pre => Present (GT);
+   --  Get the TBAA type tag for the components, of type GT, of an array
+
    function Get_TBAA_Name
      (Kind   : TBAA_Kind;
       TE     : Opt_Void_Or_Type_Kind_Id := Empty;
@@ -941,6 +945,39 @@ package body GNATLLVM.Aliasing is
       return TBAA;
    end Get_Field_TBAA;
 
+   ------------------------
+   -- Get_Component_TBAA --
+   ------------------------
+
+   function Get_Component_TBAA (GT : GL_Type) return Metadata_T is
+      TE : constant Type_Kind_Id := Full_Etype (GT);
+      BT : constant Type_Kind_Id := Full_Base_Type (TE);
+
+   begin
+      --  Array types that aren't derived from each other can nevertheless be
+      --  converted to each other if their component subtypes statically
+      --  match, and we may treat such a conversion as a view of the same
+      --  object, even if just one of the types has aliased components. So all
+      --  arrays with components of the same type use the same type tag, which
+      --  is one for aliased objects.
+      --
+      --  Different subtypes of the same type may statically match, unless
+      --  they're the first subtype, but we have different tags for them. So
+      --  use the tag of the base type, which is a parent of all of these, if
+      --  there is one of the same size.
+
+      if TE = BT or else Is_First_Subtype (TE) then
+         return Get_TBAA_Type (GT, Array_Component);
+      elsif Is_Elementary_Type (TE) and then Is_Primitive_GL_Type (GT)
+        and then ULL'(Get_Type_Size_In_Bytes (GT)) =
+                   Get_Type_Size_In_Bytes (Primitive_GL_Type (BT))
+      then
+         return Get_TBAA_Type (BT, Native);
+      else
+         return No_Metadata_T;
+      end if;
+   end Get_Component_TBAA;
+
    -------------------
    -- Get_TBAA_Name --
    -------------------
@@ -985,6 +1022,8 @@ package body GNATLLVM.Aliasing is
             Append (Buf, "#T");
             Append (Buf, Name_Idx);
             Name_Idx := Name_Idx + 1;
+         when Array_Component =>
+            Append (Buf, "#C");
       end case;
 
       Append (Buf, Suffix);
@@ -1029,6 +1068,8 @@ package body GNATLLVM.Aliasing is
             return Create_TBAA_Type (GT, Unique, Parent => Native_TBAA);
          when Unique_Aliased =>
             return Create_TBAA_Type (GT, Unique_Aliased, Parent => TBAA);
+         when Array_Component =>
+            return Create_TBAA_Type (GT, Array_Component, Parent => TBAA);
       end case;
    end Get_TBAA_Type;
 
@@ -1141,6 +1182,8 @@ package body GNATLLVM.Aliasing is
             return Create_TBAA_Type (E_TE, Unique, Parent => Native_TBAA);
          when Unique_Aliased =>
             return Create_TBAA_Type (E_TE, Unique_Aliased, Parent => TBAA);
+         when Array_Component =>
+            return Create_TBAA_Type (E_TE, Array_Component, Parent => TBAA);
       end case;
 
    end Get_TBAA_Type;
@@ -1165,7 +1208,7 @@ package body GNATLLVM.Aliasing is
          else (case Kind is
                  when For_Aliased             => TBAA,
                  when Native                  => TBAA_Parent (TBAA),
-                 when Unique | Unique_Aliased =>
+                 when Unique | Unique_Aliased | Array_Component =>
                     Create_TBAA_Type (TE, Kind, Our_Parent)));
 
    begin
@@ -1278,6 +1321,20 @@ package body GNATLLVM.Aliasing is
 
       if Is_Access_Subprogram_Type (TE) then
          return No_Metadata_T;
+
+      --  Each use of an anonymous access type makes a new type, but arrays
+      --  with components of such types can be converted to each other if the
+      --  designated subtypes match. So use the same type tag for all of them.
+
+      elsif Ekind (TE) = E_Anonymous_Access_Type then
+         return Create_TBAA_Scalar_Type_Node
+           ((case Kind is
+               when Native                  => "access#TN",
+               when For_Aliased             => "access",
+               when Array_Component         => "access#C",
+               when Unique | Unique_Aliased =>
+                  Get_TBAA_Name (Kind, TE => TE)),
+            Get_Type_Size_In_Bytes (Type_Of (GT)), Parent);
       else
          return Create_TBAA_Scalar_Type_Node
            (Get_TBAA_Name (Kind, TE => TE),
@@ -1373,8 +1430,7 @@ package body GNATLLVM.Aliasing is
       --  Start by setting the component type tag, if there is one
 
       TI.Component   :=
-        Get_TBAA_Type (Comp_GT,
-                       Kind_From_Aliased (Has_Aliased_Components (A_TE)));
+        Get_Component_TBAA (Comp_GT);
 
       --  Now compute the TBAA struct tag for bounds. Since bounds can't
       --  be modified, use a non-aliased unique version of the bound type.

@@ -152,13 +152,21 @@ package body GNATLLVM.Conversions is
          return False;
 
       --  This is a no-op if the two LLVM types are the same or if both
-      --  GNAT types aren't scalar types.
+      --  GNAT types aren't scalar types. But two access types may have
+      --  different representations, namely a thin and a fat pointer, which
+      --  have different sizes. Don't compare their types: those also depend
+      --  on the designated type.
 
       else
          return (Is_Reference (V) and then Relationship (V) /= Fat_Pointer
                  and then Element_Type_Of (V) = Type_Of (GT))
            or else (not Is_Scalar_Type (GT)
-                    and then not Is_Scalar_Type (Related_Type (V)));
+                    and then not Is_Scalar_Type (Related_Type (V))
+                    and then not (Is_Access_Type (GT)
+                                  and then Is_Access_Type (Related_Type (V))
+                                  and then ULL'(Get_Type_Size (GT)) /=
+                                             Get_Type_Size
+                                               (Related_Type (V))));
       end if;
 
    end Is_Nop_Conversion;

@@ -764,9 +764,10 @@ package body GNATLLVM.Instructions is
 
    begin
       --  If we can omit an overflow test or the input and output are the
-      --  same, we have no overflow.
+      --  same, we have no overflow. Nor if this isn't a value, but the
+      --  "unknown" contents of memory, from which we're extracting a bitfield.
 
-      if No_Overflow_Test (Result, V)
+      if No_Overflow_Test (Result, V) or else not Is_Data (V)
         or else Is_Const_Int_Values_Equal (V, Result)
       then
          return False;
@@ -781,10 +782,9 @@ package body GNATLLVM.Instructions is
          --  Otherwise, we could have an issue because LLVM views all constants
          --  as sign-extended, so if the high-order bit is set, it'll extend
          --  the sign all the way out. We check for this by masking the
-         --  value to its width. But don't do this unless we have data (not
-         --  "unknown"
+         --  value to its width.
 
-      elsif Is_Data (V) then
+      else
          declare
             Mask          : constant GL_Value :=
               Const_Int (V, (ULL (2) ** Bitsize) - 1);
@@ -793,11 +793,6 @@ package body GNATLLVM.Instructions is
          begin
             return not Is_Const_Int_Values_Equal (V, Masked_Result);
          end;
-
-         --  Otherwise, no overflow could have occurred
-
-      else
-         return False;
       end if;
    end Trunc_Overflowed;
 

@@ -120,9 +120,13 @@ package GNATLLVM.Aliasing is
       --  Used for non-aliased objects of the type (but not if
       --  -fc-style-aliasing). The parent is the Native kind.
 
-      Unique_Aliased
+      Unique_Aliased,
       --  Used for aliased object of the type (or all objects if
       --  -fc-style-aliasing). The parent is the For_Aliased kind.
+
+      Array_Component
+      --  Used for the components of all arrays with components of the type,
+      --  whether aliased or not. The parent is the For_Aliased kind.
      );
 
    function Kind_From_Aliased (Is_Aliased : Boolean) return TBAA_Kind is

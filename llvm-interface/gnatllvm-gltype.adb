@@ -648,6 +648,15 @@ package body GNATLLVM.GLType is
       --  that could create a new GL_Type since that will invalidate it.
 
       declare
+         Bias   : constant GL_Value :=
+           (if   Needs_Bias
+            then Emit_Convert_Value
+                   (Low_Bound (Simplify_Range (Scalar_Range (Prim_GT))),
+                    Prim_GT)
+            else No_GL_Value);
+         --  This may look for or create GL_Types, so we must do it before we
+         --  add ours, which isn't valid until it's complete.
+
          Ret_GT : constant GL_Type := New_GT (TE);
          GTI    : GL_Type_Info renames GL_Types.Table (Ret_GT);
 
@@ -665,9 +674,7 @@ package body GNATLLVM.GLType is
          if Needs_Bias then
             GTI.MD   := Int_Ty (Int_Sz, Is_Unsigned_Type (GT));
             GTI.Kind := Biased;
-            GTI.Bias :=
-              Emit_Convert_Value
-                (Low_Bound (Simplify_Range (Scalar_Range (Prim_GT))), Prim_GT);
+            GTI.Bias := Bias;
 
          --  If this is a discrete or fixed-point type and a size was
          --  specified that's no larger than the largest integral type,

@@ -234,7 +234,7 @@ package body GNATLLVM.Types is
    function From_Const (V : GL_Value) return BA_Data is
      (if   Is_A_Constant_Int (V)
       then (False, Related_Type (V), UI_From_GL_Value (V), No_Uint)
-      else No_BA)
+      else Unknown_BA (Related_Type (V)))
      with Pre => Is_Constant (V);
    --  Likewise, for back-annotation
 
@@ -1986,7 +1986,7 @@ package body GNATLLVM.Types is
       --  If either isn't valid, return invalid
 
       if No (LHS_Op) or else No (RHS_Op) then
-         return No_BA;
+         return Unknown_BA (LHS.GT);
 
       --  Otherwise build and return a node. If there's a constant, it
       --  should be in the RHS.
@@ -2042,7 +2042,7 @@ package body GNATLLVM.Types is
       --  If either isn't valid, return invalid
 
       if No (LHS_Op) or else No (RHS_Op) then
-         return No_BA;
+         return Unknown_BA (Boolean_GL_Type);
 
       --  Otherwise, build and return a node
 
@@ -2150,7 +2150,7 @@ package body GNATLLVM.Types is
       --  If any isn't valid, return invalid
 
       if No (If_Op) or else No (Then_Op) or else No (Else_Op) then
-         return No_BA;
+         return Unknown_BA (V_Then.GT);
 
       --  Otherwise, build and return a node
 
@@ -2308,7 +2308,8 @@ package body GNATLLVM.Types is
 
       --  And now return the value
 
-      return (No (SO_Info), Bitsize_GL_Type, No_Uint, SO_Info);
+      return (if   No (SO_Info) then Unknown_BA (Bitsize_GL_Type)
+              else (False, Bitsize_GL_Type, No_Uint, SO_Info));
    end Emit_Expr;
 
    ------------------

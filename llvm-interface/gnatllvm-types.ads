@@ -703,8 +703,15 @@ package GNATLLVM.Types is
 
    No_BA   : constant BA_Data := (True, No_GL_Type, No_Uint, No_Uint);
 
-   function No      (V : BA_Data) return Boolean is (V =  No_BA);
-   function Present (V : BA_Data) return Boolean is (V /= No_BA);
+   function Unknown_BA (GT : GL_Type) return BA_Data is
+     ((True, GT, No_Uint, No_Uint));
+   --  A value that we can't represent. Unlike No_BA, which says that there
+   --  is no value, this has a type, so that the generic packages that compute
+   --  sizes, which compare with No_BA, don't take it for one not yet set.
+
+   function No      (V : BA_Data) return Boolean is (V.Is_None);
+   function Present (V : BA_Data) return Boolean is (not V.Is_None);
+   --  Says whether we have a value, so No is True for both of the above
 
    --  To simplify the operations below, define access types for unary
    --  and binary operations on Uints.
@@ -738,7 +745,7 @@ package GNATLLVM.Types is
 
    function Related_Type (V : BA_Data) return GL_Type is
      (V.GT)
-     with Pre => Present (V);
+     with Pre => Present (V.GT);
 
    function Const
      (C : ULL; Unused_Sign_Extend : Boolean := False) return BA_Data
@@ -893,7 +900,7 @@ package GNATLLVM.Types is
       Unused_Idx_Arr : Index_Array;
       Unused_Name    : String := "") return BA_Data
    is
-      (No_BA)
+      (Unknown_BA (GT))
      with Pre => Present (GT) and then Present (V);
 
    function Convert
@@ -912,7 +919,7 @@ package GNATLLVM.Types is
      with Pre => Present (GT);
 
    function Undef (GT : GL_Type) return BA_Data is
-     (No_BA)
+     (Unknown_BA (GT))
      with Pre => Present (GT);
 
    pragma Annotate (Xcov, Exempt_On, "Debug helpers");

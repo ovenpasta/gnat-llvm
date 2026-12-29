@@ -205,6 +205,10 @@ package body GNATLLVM.Records is
 
       function No      (V : Result) return Boolean is (V =  No_Result);
       function Present (V : Result) return Boolean is (V /= No_Result);
+      --  These say whether a size was passed or set yet. For BA_Data, one
+      --  that was, but isn't known (see Unknown_BA), is Present here: we
+      --  mustn't replace it, so that what's computed from it isn't known
+      --  either.
 
       --  See if a constant zero. The use of "min" below is to ensure
       --  that we won't unnecessarily overflow in the BA_Data case.
@@ -1558,9 +1562,12 @@ package body GNATLLVM.Records is
                                          No_Padding => No_Padding);
       end loop;
 
-      --  Now compute the resulting size
+      --  If we don't know one of them, we don't know the resulting size.
+      --  Otherwise, compute it.
 
-      return Get_Variant_Expr (RI, Sizes);
+      return (if   (for some Size of Sizes => No (Size))
+              then Unknown_BA (Bitsize_GL_Type)
+              else Get_Variant_Expr (RI, Sizes));
    end Get_Variant_Size;
 
    -------------------------------
