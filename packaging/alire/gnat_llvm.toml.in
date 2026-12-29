@@ -7,7 +7,8 @@ GNAT-LLVM (GCC @GCC_VERSION@ front end, LLVM 21 back end) with prebuilt runtimes
 
 - wasm32: rts-wasm, rts-wasm-eh, rts-wasm-emcc, rts-wasm-emcc-eh,
   rts-wasm-wasi-eh (and -exnref variants of the EH runtimes)
-- native: rts-native
+- native: rts-native, on Linux and on macOS 15 or later (x86_64 and aarch64).
+  macOS needs Apple's Command Line Tools, for the linker and the SDK
 - Android 10 or later: rts-android for arm64-v8a, armeabi-v7a and x86_64, on
   x86_64 Linux. They need the Android NDK, r28 or later
 

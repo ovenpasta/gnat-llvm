@@ -34,7 +34,8 @@ mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 URL_BASE=${URL_BASE:-file://$OUT}
 
-ARCH=$(uname -m)
+#  Alire's name for it: Apple calls aarch64 arm64
+ARCH=$(uname -m | sed s/arm64/aarch64/)
 case $(uname -s) in
    Linux)  OS=linux ;;
    Darwin) OS=macos ;;
@@ -103,6 +104,21 @@ if [ -n "$LLVM_PREFIX" ]; then
    for t in clang lld llvm-ar; do
       cp "$LLVM_PREFIX/bin/$t" "$STAGE/bin/"
    done
+   if [ "$OS" = macos ]; then
+      #  A clang that Apple did not build does not know where the SDK is, and
+      #  without it finds neither the C headers nor libSystem.  Apple's own
+      #  /usr/bin/clang asks xcrun; do the same.  Only targets of Apple read
+      #  SDKROOT.
+      mv "$STAGE/bin/clang" "$STAGE/bin/clang-real"
+      cat > "$STAGE/bin/clang" <<'EOF'
+#!/bin/sh
+if [ -z "${SDKROOT:-}" ] && SDKROOT=$(xcrun --show-sdk-path 2>/dev/null); then
+   export SDKROOT
+fi
+exec "${0%/*}/clang-real" "$@"
+EOF
+      chmod +x "$STAGE/bin/clang"
+   fi
    ln -s lld "$STAGE/bin/wasm-ld"
    ln -s lld "$STAGE/bin/ld.lld"
    ln -s llvm-ar "$STAGE/bin/llvm-ranlib"

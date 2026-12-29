@@ -1,6 +1,7 @@
-#  Build GNAT-LLVM binary toolchains (compiler + native, wasm32 and, on x86_64,
-#  Android runtimes, bundled clang / wasm-ld) and publish them as a GitHub release, together
-#  with an Alire index manifest for the gnat_llvm toolchain crate.
+#  Build GNAT-LLVM binary toolchains (compiler + native, wasm32 and, on x86_64
+#  Linux, Android runtimes, bundled clang / wasm-ld) for Linux and macOS, and
+#  publish them as a GitHub release, together with an Alire index manifest for
+#  the gnat_llvm toolchain crate.
 #
 #  Runs on a "v*" tag push (publishes a release) or manually (artifacts only,
 #  unless "release" is set).
@@ -25,7 +26,6 @@ env:
   LLVM_VERSION: "21.1.8"
   EMSDK_VERSION: "5.0.2"
   WASI_SDK: "34"
-  GNAT_FSF: "gnat-15.2.0-1"
   GPRBUILD_FSF: "gprbuild-25.0.0-1"
 
 jobs:
@@ -34,36 +34,72 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          #  os is Alire's name for the system, fsf_os the one of
+          #  GNAT-FSF-builds.  cc and cxx build LLVM: GNAT's on Linux, Apple's
+          #  clang (the default of build-llvm.sh) on macOS.
           - runner: ubuntu-22.04
+            os: linux
+            fsf_os: linux
             arch: x86_64
+            cc: gcc
+            cxx: g++
+            gnat: gnat-15.2.0-1
             gnat_sha: 4640d4b369833947ab1a156753f4db0ecd44b0f14410b5b2bc2a14df496604bb
             gprbuild_sha: 9a2e6cfb9c4add85c7c411e95533c46728aae7de19a9a0b056abf53bd9795b0d
           - runner: ubuntu-22.04-arm
+            os: linux
+            fsf_os: linux
             arch: aarch64
+            cc: gcc
+            cxx: g++
+            gnat: gnat-15.2.0-1
             gnat_sha: 54b1000a1b85f0ec241c71d375bae7602239875a01132f5dc5789a632870a1c7
             gprbuild_sha: 5e58c08eb6d0bd15f98654777a53fbb1e4329e38fec7074de08429989850562b
+          #  GNAT 15.2 has no build for Apple Silicon, so macOS uses GNAT 16.1
+          - runner: macos-26
+            os: macos
+            fsf_os: darwin
+            arch: aarch64
+            gnat: gnat-16.1.0-1
+            gnat_sha: 657cf254323eb91f79768918e8bd8887d6da7ac6056732a38f21e2848267da18
+            gprbuild_sha: c2b4ada4acaec18cb953beeef2153414399302a24b900befe8f90681e207350c
+          - runner: macos-26-intel
+            os: macos
+            fsf_os: darwin
+            arch: x86_64
+            gnat: gnat-16.1.0-1
+            gnat_sha: bb6d1434dc8850d7c6523eb455ab27f1f94eb760222c6c8acd540631e3f629bb
+            gprbuild_sha: d8b2ccb71236477e099bdff56ec4d3fe8dee03d5f47d9e0b912f0c8ab5826499
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
 
       - name: Install host tools
-        run: sudo apt-get update && sudo apt-get install -y ninja-build qemu-user
+        run: |
+          if [ "${{ matrix.os }}" = macos ]; then
+            brew install ninja
+          else
+            sudo apt-get update && sudo apt-get install -y ninja-build qemu-user
+          fi
 
-      #  GNAT 15 and gprbuild from the same builds Alire's gnat_native and
-      #  gprbuild crates use (glibc 2.35 baseline, as for this toolchain).
+      #  GNAT and gprbuild from the same builds Alire's gnat_native and
+      #  gprbuild crates use (on Linux, glibc 2.35 baseline, as for this
+      #  toolchain).
       - name: Install GNAT and gprbuild
         run: |
           fetch () {  # fetch URL SHA256 DIR
             curl -sSfL -o pkg.tar.gz "$1"
-            echo "$2  pkg.tar.gz" | sha256sum -c -
+            echo "$2  pkg.tar.gz" | shasum -a 256 -c -
             mkdir -p "$3" && tar -C "$3" --strip-components=1 -xzf pkg.tar.gz
             rm pkg.tar.gz
           }
           FSF=https://github.com/alire-project/GNAT-FSF-builds/releases/download
-          fetch "$FSF/$GNAT_FSF/gnat-${{ matrix.arch }}-linux-${GNAT_FSF#gnat-}.tar.gz" \
+          GNAT_FSF=${{ matrix.gnat }}
+          SYS=${{ matrix.arch }}-${{ matrix.fsf_os }}
+          fetch "$FSF/$GNAT_FSF/gnat-$SYS-${GNAT_FSF#gnat-}.tar.gz" \
             ${{ matrix.gnat_sha }} "$HOME/gnat"
-          fetch "$FSF/$GPRBUILD_FSF/gprbuild-${{ matrix.arch }}-linux-${GPRBUILD_FSF#gprbuild-}.tar.gz" \
+          fetch "$FSF/$GPRBUILD_FSF/gprbuild-$SYS-${GPRBUILD_FSF#gprbuild-}.tar.gz" \
             ${{ matrix.gprbuild_sha }} "$HOME/gprbuild"
           echo "$HOME/gnat/bin" >> "$GITHUB_PATH"
           echo "$HOME/gprbuild/bin" >> "$GITHUB_PATH"
@@ -75,12 +111,12 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/llvm
-          key: llvm-${{ env.LLVM_VERSION }}-${{ matrix.arch }}-${{ hashFiles('packaging/ci/build-llvm.sh') }}
+          key: llvm-${{ env.LLVM_VERSION }}-${{ matrix.os }}-${{ matrix.arch }}-${{ hashFiles('packaging/ci/build-llvm.sh') }}
 
       - name: Build LLVM
         if: steps.llvm-cache.outputs.cache-hit != 'true'
         run: |
-          CC=gcc CXX=g++ WORK=$RUNNER_TEMP/llvm-work \
+          CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} WORK=$RUNNER_TEMP/llvm-work \
             packaging/ci/build-llvm.sh "$HOME/llvm"
           rm -rf "$RUNNER_TEMP/llvm-work"
 
@@ -99,11 +135,23 @@ jobs:
       - name: Build compiler and native runtime
         run: |
           LLVM_PREFIX=$HOME/llvm packaging/ci/build-toolchain.sh compiler
-          #  Only libc / libm / libpthread etc. may remain dynamic.
-          ldd llvm-interface/bin/llvm-gnat1
-          if ldd llvm-interface/bin/llvm-gnat1 | grep -E 'LLVM|clang|stdc\+\+'; then
-            echo "llvm-gnat1 is not statically linked against LLVM" >&2
-            exit 1
+          #  Only libc / libm / libpthread etc. may remain dynamic; on macOS,
+          #  only what macOS itself has.
+          if [ "${{ matrix.os }}" = macos ]; then
+            #  The oldest macOS it runs on
+            otool -l llvm-interface/bin/llvm-gnat1 | grep -A4 LC_BUILD_VERSION
+            otool -L llvm-interface/bin/llvm-gnat1
+            if otool -L llvm-interface/bin/llvm-gnat1 | tail -n +2 \
+                 | grep -v -E '^[[:space:]]*/(usr/lib|System)/'; then
+              echo "llvm-gnat1 needs libraries that macOS does not have" >&2
+              exit 1
+            fi
+          else
+            ldd llvm-interface/bin/llvm-gnat1
+            if ldd llvm-interface/bin/llvm-gnat1 | grep -E 'LLVM|clang|stdc\+\+'; then
+              echo "llvm-gnat1 is not statically linked against LLVM" >&2
+              exit 1
+            fi
           fi
 
       - name: Install Emscripten and the WASI sysroot
@@ -127,7 +175,7 @@ jobs:
 
       #  Google has no NDK for aarch64 Linux yet (r31 will have one)
       - name: Build Android runtimes
-        if: matrix.arch == 'x86_64'
+        if: matrix.os == 'linux' && matrix.arch == 'x86_64'
         run: |
           export ANDROID_NDK=$HOME/android-ndk
           echo "ANDROID_NDK=$ANDROID_NDK" >> "$GITHUB_ENV"
@@ -200,7 +248,7 @@ jobs:
 
       #  From the tarball, unpacked elsewhere. android.yml has the real tests.
       - name: Smoke test (Android)
-        if: matrix.arch == 'x86_64'
+        if: matrix.os == 'linux' && matrix.arch == 'x86_64'
         run: |
           mkdir "$RUNNER_TEMP/android" && cd "$RUNNER_TEMP/android"
           tar -xzf "$RUNNER_TEMP"/dist/gnat_llvm-*.tar.gz
@@ -232,7 +280,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: gnat_llvm-${{ matrix.arch }}-linux
+          name: gnat_llvm-${{ matrix.arch }}-${{ matrix.os }}
           path: |
             ${{ runner.temp }}/dist/*.tar.gz
             ${{ runner.temp }}/dist/*.sha256
