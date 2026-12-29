@@ -1,0 +1,57 @@
+#  Expected failures of gnat.dg with GNAT LLVM, native x86_64.
+#
+#  [GROUP] CAUSE starts a group of tests that fail for the same cause; each
+#  line below it is a test, its outcome (see gnat_dg.py) and what goes wrong.
+#
+#  UNSUPPORTED NUMBER REASON is how many tests are unsupported for that reason.
+#  If there are more, something that worked no longer does.
+
+UNSUPPORTED 366 reverse storage order
+UNSUPPORTED  16 needs strub
+UNSUPPORTED   2 convention C++
+UNSUPPORTED   1 only for *-*-solaris2.*
+UNSUPPORTED   1 only for arm*-*-*
+UNSUPPORTED   2 only for hppa*-*-* sparc*-*-* powerpc-*-* powerpc64-*-*
+
+[front-end] A bug in GCC's front end, in the unnesting that GNAT LLVM needs
+subpools1            CRASH     Exp_Unst uses a Subps_Index that isn't set
+
+[signal] No handler in the subprogram that gets a signal: ../signal-exceptions
+div_zero             RUN       division by zero with checks suppressed
+null_pointer_deref1  RUN       null dereference with checks suppressed
+memtrap              SCAN      the handler of a store to address 0 is deleted
+
+[atomic] Atomic or volatile full access that isn't supported
+atomic9              REJECTED  8-bit type in a 32-bit atomic object
+specs/atomic3        REJECTED  record type whose alignment isn't raised
+vfa1_4               REJECTED  array of records, whose alignment isn't raised
+
+[import] Limitation on imported variables
+array41              REJECTED  dynamic size, and an external name used twice
+
+[intrinsic] Builtins of GCC that are not intrinsics of GNAT LLVM
+sse_nolib            LINK      __builtin_ia32_addss
+
+[layout] A valid record layout that isn't the one of GCC
+discr32              RUN       component without a clause: after all variants
+
+[optimization] The code is correct, but not optimized as GCC does
+test_raise_from_pure RUN       an unused call isn't deleted, and raises
+sin_cos              SCAN      sin and cos of the same value are two calls
+string_merge1        SCAN      a string isn't in a mergeable section
+string_merge2        SCAN      a string isn't in a mergeable section
+
+[gcc-option] Options that GNAT LLVM ignores
+trampoline4          SCAN      -ftrampolines: no trampolines on the stack
+dinst                SCAN      -gnateS: no discriminators for generic instances
+
+[diagnostic] Diagnostics of GCC's code generator
+aggr26               MISSING   Storage_Error for a huge object; it is raised
+frame_overflow       MISSING   huge objects; LLVM warns about the frame
+frame_overflow2      MISSING   huge object; LLVM warns about the frame
+opt92                EXCESS    huge object; LLVM warns about the frame
+inline3              MISSING   Inline_Always that can't be done
+specs/bss1           MISSING   an explicit zero in .bss, which LLVM accepts
+specs/linker_alias   REJECTED  the same error, with another text
+uninit_func          MISSING   use of an uninitialized variable, with -Wall
+warn13               MISSING   pragma Warnings with a -W switch of GCC

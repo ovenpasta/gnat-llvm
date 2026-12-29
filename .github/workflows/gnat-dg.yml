@@ -1,0 +1,34 @@
+#  gnat.dg, GCC's regression suite for GNAT, on GNAT LLVM, native x86_64, and
+#  on GNAT (GCC) itself as the control.  GNAT LLVM is tested as it's released,
+#  and in a debug build, whose assertions find bugs that otherwise don't show.
+
+name: gnat.dg
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: gnat-dg-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gnat-dg:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: native
+          - target: native
+            assertions: true
+          - target: gcc
+    uses: ./.github/workflows/acats.yml
+    with:
+      suite: gnat-dg
+      target: ${{ matrix.target }}
+      assertions: ${{ matrix.assertions || false }}

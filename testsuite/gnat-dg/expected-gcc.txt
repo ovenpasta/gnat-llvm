@@ -1,0 +1,9 @@
+#  Expected failures of gnat.dg with GCC's GNAT. See expected-native.txt for
+#  the format.
+
+UNSUPPORTED   1 only for *-*-solaris2.*
+UNSUPPORTED   1 only for arm*-*-*
+UNSUPPORTED   2 only for hppa*-*-* sparc*-*-* powerpc-*-* powerpc64-*-*
+
+[test] DejaGnu doesn't see this, as gnatmake rejects the -w of the test
+vect8                REJECTED  the alignment of a vector type is too small

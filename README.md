@@ -7,6 +7,7 @@ GNAT LLVM
 [![ACATS gcc](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-gcc.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-gcc.yml)
 [![Android](https://github.com/ovenpasta/gnat-llvm/actions/workflows/android.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/android.yml)
 [![ACATS wasi](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-wasi.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/acats-wasi.yml)
+[![gnat.dg](https://github.com/ovenpasta/gnat-llvm/actions/workflows/gnat-dg.yml/badge.svg?branch=master)](https://github.com/ovenpasta/gnat-llvm/actions/workflows/gnat-dg.yml)
 
 This is an Ada compiler based on LLVM, connecting the GNAT front-end to the
 LLVM code generator to generate LLVM bitcode for Ada and to open the LLVM
@@ -157,6 +158,8 @@ Additional docs
 - Ada programs and apps for Android: [llvm-interface/BUILD-ANDROID.md](llvm-interface/BUILD-ANDROID.md),
   and how the port works: [llvm-interface/ANDROID.md](llvm-interface/ANDROID.md)
 - Running ACATS: [testsuite/gcc-acats/README.md](testsuite/gcc-acats/README.md)
+- Running gnat.dg, GCC's regression suite for GNAT:
+  [testsuite/gnat-dg/README.md](testsuite/gnat-dg/README.md)
 
 Targets and Runtimes
 --------------------
@@ -277,6 +280,16 @@ for example, don't need a signal. Known differences from GCC:
 
 As in GCC, a handler may not see the assignments that the subprogram with the
 error made before it (RM 11.6).
+
+Link-time optimization
+----------------------
+
+The optimizer is told which objects can't overlap, going by their types.
+With LTO, that can be wrong for objects that several units access, such as
+record components, library-level objects, and array components with a
+representation other than that of their type: each unit may describe them under
+another name, so the linker may reorder or delete accesses. Compile with
+`-fno-strict-aliasing` for LTO.
 
 License
 -------

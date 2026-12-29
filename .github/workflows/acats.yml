@@ -1,6 +1,7 @@
 #  Run ACATS 4 (testsuite/gcc-acats) on one target; any failing test fails the
 #  job.  Called by acats-gcc.yml, acats-native.yml and acats-wasi.yml: they are
-#  separate workflows because a status badge shows a whole workflow.
+#  separate workflows because a status badge shows a whole workflow.  For
+#  gnat-dg.yml, run gnat.dg (testsuite/gnat-dg) instead.
 #
 #  Unlike release.yml, which needs a static LLVM and an old glibc, this uses
 #  Debian's LLVM 21 packages and so does not have to build LLVM.
@@ -16,6 +17,14 @@ on:
         required: true
       debug:
         description: "compile the tests with -g"
+        type: boolean
+        default: false
+      suite:
+        description: "acats or gnat-dg"
+        type: string
+        default: acats
+      assertions:
+        description: "use a debug build of GNAT LLVM, with assertions"
         type: boolean
         default: false
 
@@ -36,7 +45,7 @@ defaults:
 
 jobs:
   acats:
-    name: ${{ inputs.target }}${{ inputs.debug && ' -g' || '' }}
+    name: ${{ inputs.target }}${{ inputs.debug && ' -g' || '' }}${{ inputs.assertions && ' (assertions)' || '' }}
     runs-on: ubuntu-24.04
     container: debian:trixie
     timeout-minutes: 180
@@ -77,7 +86,7 @@ jobs:
           make -C llvm-interface PROCS="$(nproc)" \
             LLVM_CONFIG=/usr/lib/llvm-21/bin/llvm-config \
             CLANG_LINK_LIB=clangBasic llvm_target="$(gcc -dumpmachine)" \
-            gnatlib-automated
+            ${{ inputs.assertions && 'gnatlib' || 'gnatlib-automated' }}
 
       - name: Install Node.js
         if: inputs.target == 'wasi'
@@ -106,18 +115,40 @@ jobs:
             wasm-wasi-eh
 
       - name: Test exceptions raised by a signal
-        if: inputs.target == 'native' && !inputs.debug
+        if: inputs.suite == 'acats' && inputs.target == 'native' && !inputs.debug
         run: testsuite/signal-exceptions/run.sh
 
       - name: Test tasks of foreign threads
-        if: inputs.target == 'native' && !inputs.debug
+        if: inputs.suite == 'acats' && inputs.target == 'native' && !inputs.debug
         run: testsuite/foreign-threads/run.sh
 
       - name: Test fixed compiler bugs
-        if: inputs.target == 'native' && !inputs.debug
+        if: inputs.suite == 'acats' && inputs.target == 'native' && !inputs.debug
         run: testsuite/regressions/run.sh
 
+      - name: Test thread-local variables
+        if: inputs.suite == 'acats' && inputs.target == 'native' && !inputs.debug
+        run: testsuite/tls/run.sh
+
+      - name: Run gnat.dg
+        if: inputs.suite == 'gnat-dg'
+        run: |
+          python3 testsuite/gnat-dg/gnat_dg.py --target "${{ inputs.target }}" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results and logs of gnat.dg
+        if: always() && inputs.suite == 'gnat-dg'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gnat-dg-${{ inputs.target }}${{ inputs.assertions && '-assertions' || '' }}
+          path: |
+            testsuite/gnat-dg/work/*/results.txt
+            testsuite/gnat-dg/work/*/summary.txt
+            testsuite/gnat-dg/work/*/tests/**/log
+          if-no-files-found: ignore
+
       - name: Run ACATS
+        if: inputs.suite == 'acats'
         run: |
           args=(--target "${{ inputs.target }}")
           if [ "${{ inputs.debug }}" = true ]; then
@@ -130,7 +161,7 @@ jobs:
           python3 testsuite/gcc-acats/gcc_acats.py "${args[@]}" | tee acats.txt
 
       - name: Summary
-        if: always()
+        if: always() && inputs.suite == 'acats'
         run: |
           if [ -f acats.txt ]; then
             { echo "### ACATS 4, ${{ inputs.target }}${{ inputs.debug && ' -g' || '' }}"; echo '```'
@@ -139,7 +170,7 @@ jobs:
           fi
 
       - name: Upload results and logs
-        if: always()
+        if: always() && inputs.suite == 'acats'
         uses: actions/upload-artifact@v4
         with:
           name: acats-${{ inputs.target }}${{ inputs.debug && '-g' || '' }}
