@@ -85,6 +85,10 @@ procedure GCC_Wrapper is
      and then Switch (Switch'First .. Switch'First + S'Length - 1) = S);
    --  Return True if Switch starts with S
 
+   function Apple_Target return Boolean;
+   --  Return True if the target is one of Apple's: the last one given on the
+   --  command line, else the default one.
+
    function Argument_Exists (Arg : String) return Boolean;
    --  Check if Arg is already on the list.
 
@@ -118,6 +122,25 @@ procedure GCC_Wrapper is
    --  aarch64-linux-android29 shares the aarch64-linux-android helper), and
    --  finally the default target triple. The function allocates memory that
    --  needs to be freed by the caller.
+
+   ------------------
+   -- Apple_Target --
+   ------------------
+
+   function Apple_Target return Boolean is
+      function Is_Apple (Triple : String) return Boolean is
+        (Index (Triple, "-apple-") in Triple'Range);
+   begin
+      for J in reverse 1 .. Argument_Count loop
+         if Starts_With (Argument (J), "--target=") then
+            return Is_Apple (Argument (J));
+         elsif Argument (J) = "-target" and then J < Argument_Count then
+            return Is_Apple (Argument (J + 1));
+         end if;
+      end loop;
+
+      return Is_Apple (Default_Target_Triple);
+   end Apple_Target;
 
    ---------------------
    -- Argument_Exists --
@@ -501,6 +524,12 @@ begin
          elsif (Compiler = Bundled_Clang or else Compiler = External_Clang)
            and then Arg = "-fno-tree-loop-distribute-patterns"
          then
+            null;
+
+         --  Clang refuses -static-libgcc for the targets of Apple, which
+         --  have no libgcc. gprbuild passes it to link with a static runtime.
+
+         elsif Arg = "-static-libgcc" and then Apple_Target then
             null;
 
          --  Recognize -fdump-scos specially
