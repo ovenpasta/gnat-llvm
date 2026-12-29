@@ -59,7 +59,7 @@ jobs:
             ca-certificates curl git make python3 libc6-dev
           if [ "${{ inputs.target }}" != gcc ]; then
             apt-get install -y --no-install-recommends -t trixie-backports \
-              llvm-21-dev libclang-21-dev clang-21 lld-21
+              llvm-21-dev libclang-21-dev clang-21 lld-21 libclang-rt-21-dev
             echo /usr/lib/llvm-21/bin >> "$GITHUB_PATH"
           fi
 
@@ -130,11 +130,20 @@ jobs:
         if: inputs.suite == 'acats' && inputs.target == 'native' && !inputs.debug
         run: testsuite/tls/run.sh
 
+      #  Not as root: in a container, root can't set real-time priorities, but
+      #  GNAT's runtime thinks so, and lto8 and test_prio hang (GCC PR 126584)
       - name: Run gnat.dg
         if: inputs.suite == 'gnat-dg'
         run: |
-          python3 testsuite/gnat-dg/gnat_dg.py --target "${{ inputs.target }}" \
-            --summary "$GITHUB_STEP_SUMMARY"
+          mkdir testsuite/gnat-dg/work
+          chown nobody testsuite/gnat-dg/work
+          status=0
+          setpriv --reuid=nobody --regid=nogroup --clear-groups \
+            env HOME=/tmp PYTHONDONTWRITEBYTECODE=1 \
+            python3 testsuite/gnat-dg/gnat_dg.py --target "${{ inputs.target }}" \
+            --summary testsuite/gnat-dg/work/step-summary.md || status=$?
+          cat testsuite/gnat-dg/work/step-summary.md >> "$GITHUB_STEP_SUMMARY"
+          exit $status
 
       - name: Upload results and logs of gnat.dg
         if: always() && inputs.suite == 'gnat-dg'

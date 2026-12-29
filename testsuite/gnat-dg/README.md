@@ -65,3 +65,7 @@ build (`make build-opt`) lacks. The results are the same now, but `biased_uc`,
 
 `vect8`, `vect9` and `vect10` have the option `-w`, which `gnatmake` rejects:
 under DejaGnu they pass without being compiled. Here the compiler gets it.
+
+Don't run it as root in a container: `lto8` and `test_prio` hang there, with
+GCC's GNAT too ([GCC PR 126584](https://gcc.gnu.org/PR126584)). The `gcov` tests
+need Clang's profiling runtime (`libclang-rt-21-dev` in Debian).
