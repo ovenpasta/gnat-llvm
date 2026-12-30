@@ -406,6 +406,19 @@ $(RTSDIR):
 	  cp $(GNAT_SRC)/cfsetxspeed-tmplt.c $(RTSDIR)/cfsetxspeed.c && \
 	  bash $(GNAT_SRC)/cfsetxspeed.sh cfsetxspeed-symbol-probe $(RTSDIR)/cfsetxspeed.c llvm-nm; \
 	fi
+# Name Clang as the C compiler of the macOS runtime: raise-gcc.c does not
+# compile with GCC there, because unwind.h and include/unwind-pe.h disagree on
+# a type. gprbuild would take GNAT's gcc if there is one, as it does not see
+# that Clang's arm64-apple-darwin is GNAT's aarch64-apple-darwin, and since
+# version 26 it never takes Clang for macOS.
+ifneq ($(findstring darwin,$(target_os)),)
+	for p in libgnat libgnarl; do \
+	  sed 's/^   package Compiler is$$/& for Driver ("C") use "clang";/' \
+	    $(RTSDIR)/$$p.gpr > $(RTSDIR)/$$p.gpr.tmp && \
+	  grep -q 'use "clang"' $(RTSDIR)/$$p.gpr.tmp && \
+	  $(MV) $(RTSDIR)/$$p.gpr.tmp $(RTSDIR)/$$p.gpr || exit 1; \
+	done
+endif
 
 # llvm-gcc normally links with the Clang binary found on the PATH. If a
 # different binary is needed (such as with our target-specific Clang binaries),
