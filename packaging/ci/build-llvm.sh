@@ -6,8 +6,10 @@
 #
 #  Environment:
 #    LLVM_VERSION  release to build (default 21.1.8)
-#    CC, CXX       host compilers (use GNAT's gcc/g++ so LLVM and the GNAT-LLVM
-#                  C++ parts share one libstdc++)
+#    CC, CXX       host compilers. On Linux, use GNAT's gcc/g++ so LLVM and
+#                  the GNAT-LLVM C++ parts share one libstdc++. On macOS the
+#                  default is Apple's clang, with the system's libc++
+#    MACOSX_DEPLOYMENT_TARGET  oldest macOS the binaries run on (default 12.0)
 #    JOBS          parallel jobs (default: nproc)
 #    TARGETS       LLVM backends (default: both hosts, WebAssembly and the
 #                  embedded targets below)
@@ -23,6 +25,23 @@ case $(uname -m) in
    x86_64)        HOST_TARGET=X86 ;;
    aarch64|arm64) HOST_TARGET=AArch64 ;;
    *)             echo "unsupported host: $(uname -m)" >&2; exit 1 ;;
+esac
+
+#  On Linux, libstdc++ and libgcc are linked statically, so that the binaries
+#  only need libc.  macOS has no static C++ library, and every Mac has
+#  libc++.
+case $(uname -s) in
+   Darwin)
+      CC=${CC:-/usr/bin/clang}
+      CXX=${CXX:-/usr/bin/clang++}
+      STATIC_CXX=OFF
+      export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-12.0}
+      ;;
+   *)
+      CC=${CC:-gcc}
+      CXX=${CXX:-g++}
+      STATIC_CXX=ON
+      ;;
 esac
 
 #  Every toolchain has the same backends, whatever its host: either host,
@@ -45,12 +64,12 @@ fi
 
 #  Static libraries only (BUILD_SHARED_LIBS / LLVM_BUILD_LLVM_DYLIB off),
 #  and no optional host libraries, so the resulting binaries only need
-#  libc.  libstdc++ and libgcc are linked statically.
+#  libc (and libc++ on macOS).
 cmake -G Ninja -S llvm-project/llvm -B build \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-  -DCMAKE_C_COMPILER="${CC:-gcc}" \
-  -DCMAKE_CXX_COMPILER="${CXX:-g++}" \
+  -DCMAKE_C_COMPILER="$CC" \
+  -DCMAKE_CXX_COMPILER="$CXX" \
   -DLLVM_ENABLE_PROJECTS="clang;lld" \
   -DLLVM_TARGETS_TO_BUILD="$TARGETS" \
   -DLLVM_ENABLE_ASSERTIONS=OFF \
@@ -60,7 +79,7 @@ cmake -G Ninja -S llvm-project/llvm -B build \
   -DLLVM_ENABLE_LIBEDIT=OFF \
   -DLLVM_ENABLE_TERMINFO=OFF \
   -DLLVM_ENABLE_LIBPFM=OFF \
-  -DLLVM_STATIC_LINK_CXX_STDLIB=ON \
+  -DLLVM_STATIC_LINK_CXX_STDLIB="$STATIC_CXX" \
   -DLLVM_INCLUDE_TESTS=OFF \
   -DLLVM_INCLUDE_EXAMPLES=OFF \
   -DLLVM_INCLUDE_BENCHMARKS=OFF \

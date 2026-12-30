@@ -15,6 +15,13 @@ project Gnat_LLVM is
    LLVM_Version : Supported_LLVM_Version := External ("LLVM_Version", "19");
    Clang_Link_Lib := External ("Clang_Link_Lib", "clangBasic");
 
+   --  The compiler for the C++ sources. It has to use the C++ library that
+   --  LLVM was built with. "default" is the one gprbuild finds, GNAT's g++.
+   --  On macOS, where LLVM uses libc++, the Makefile asks for clang++.
+
+   type CXX_Compiler_Kind is ("default", "clang++");
+   CXX_Compiler : CXX_Compiler_Kind := External ("CXX_Compiler", "default");
+
    package Builder is
       for Executable ("gnat1drv.adb") use "llvm-gnat1";
 
@@ -26,6 +33,13 @@ project Gnat_LLVM is
                        "-gnateDLLVM_Version_Major=" & LLVM_Version);
 
    package Compiler is
+      case CXX_Compiler is
+         when "clang++" =>
+            for Driver ("C++") use "clang++";
+         when "default" =>
+            null;
+      end case;
+
       case Build is
          when "Debug" =>
             for Switches ("C++") use ("-g", "-Wall", "-Wno-unused-variable",
@@ -40,6 +54,16 @@ project Gnat_LLVM is
    end Compiler;
 
    package Linker is
+      --  gprbuild links with the C++ compiler. GNAT's g++ has to do it, for
+      --  the Ada part: clang++ refuses -static-libgcc on macOS.
+
+      case CXX_Compiler is
+         when "clang++" =>
+            for Driver use "g++";
+         when "default" =>
+            null;
+      end case;
+
       --  Force -static-libgcc via Required_Switches so that gprbuild does
       --  not override it.
       for Required_Switches use ("-static-libgcc");

@@ -10,7 +10,7 @@ Two crates make GNAT-LLVM usable from Alire:
   e.g. `gnat=16.1.3`): the
   compiler, the native and all wasm32 runtimes, the Android ones (x86_64
   Linux), and (in release builds) a bundled static `clang` / `wasm-ld`. Defined
-  here.
+  here. There are binaries for Linux and macOS, x86_64 and aarch64 each.
 - `adawebpack` - source crate with the Web API bindings; its manifest is
   `alire.toml` at the root of the adawebpack repository. It depends on
   `gnat_llvm` and selects the runtime.
@@ -92,6 +92,26 @@ for Runtime ("Ada") use
 Selecting a runtime by bare name (`"rts-wasm-eh"`) does not work: gprconfig
 does not search the toolchain's `lib/gnat-llvm/wasm32` directory.
 
+## macOS
+
+The toolchain needs macOS 15 or later: the compiler has the runtime of the
+GNAT that builds it, and GNAT-FSF-builds makes that for macOS 15. It also
+needs Apple's Command Line Tools (`xcode-select --install`) for the linker and
+the SDK, as Alire's `gnat_native` does.
+
+A program is built for the macOS of the SDK, unless `MACOSX_DEPLOYMENT_TARGET`
+names an older one, as with clang and with GNAT. The native runtime is built
+for macOS 15.
+
+The bundled `clang` is a script that asks `xcrun` where the SDK is, unless
+`SDKROOT` is set, and then runs the real one, `clang-real`. Apple's own
+`/usr/bin/clang` does the same. A clang that Apple did not build finds neither
+the C headers nor `libSystem` without it.
+
+The toolchain also has an `ar` and a `ranlib`, which are LLVM's. gprbuild takes
+the ones in `PATH`, and Apple's `ranlib` drops the members of a library that are
+not Mach-O, so a runtime for an embedded target would end up empty.
+
 ## Android
 
 The Android runtimes need the user's Android NDK, r28 or later, in
@@ -136,14 +156,20 @@ paths of your directories. Releases come from `release.yml` only.
 ## Release builds
 
 `.github/workflows/release.yml` runs on a `v*` tag (or manually) on
-`ubuntu-22.04` (x86_64) and `ubuntu-22.04-arm` (aarch64):
+`ubuntu-22.04` (x86_64), `ubuntu-22.04-arm` (aarch64), `macos-26` (aarch64)
+and `macos-26-intel` (x86_64):
 
-1. GNAT 15.2 and gprbuild from GNAT-FSF-builds (the binaries behind
-   Alire's `gnat_native` / `gprbuild`; glibc 2.35 baseline, so the
-   toolchain runs wherever Alire's own GNAT does).
+1. GNAT and gprbuild from GNAT-FSF-builds (the binaries behind
+   Alire's `gnat_native` / `gprbuild`): GNAT 15.2 on Linux (glibc 2.35
+   baseline, so the toolchain runs wherever Alire's own GNAT does), and
+   GNAT 16.1 on macOS, as 15.2 has no build for Apple Silicon.
 2. `build-llvm.sh`: LLVM 21 + clang + lld, static, with the X86, AArch64,
-   WebAssembly, ARM, RISC-V, AVR and MSP430 backends on both hosts, no
-   zlib/zstd/libxml2/terminfo; cached between runs.
+   WebAssembly, ARM, RISC-V, AVR and MSP430 backends on every host, no
+   zlib/zstd/libxml2/terminfo; cached between runs. On Linux GNAT's g++
+   builds it, with libstdc++ linked statically. On macOS Apple's clang
+   builds it, with the system's libc++; clang++ then also compiles the C++
+   sources of GNAT-LLVM, and GNAT's g++ links the compiler without
+   libstdc++.
 3. `build-toolchain.sh sources compiler wasm`: GCC 16.1.0 + local patches,
    llvm-bindings, adawebpack and bb-runtimes; the Production compiler
    linked statically against LLVM; the native runtime; all wasm32 runtimes

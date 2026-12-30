@@ -32,13 +32,14 @@ check_output () {  # check_output FILE: the compiler's output, in log
   return $ok
 }
 
+#  The bash of macOS, 3.2, calls an empty array unbound: hence ${a[@]+...}
 failed=0
 for file in "$here"/*.adb; do
   main=$(basename "$file" .adb)
   read -ra switches <<< "$(sed -n 's/^--  Switches: //p' "$file")"
   for opt in -O0 -O2; do
-    if llvm-gnatmake -q -f -gnat2022 $opt "${switches[@]}" "$file" \
-         > log 2>&1 &&
+    if llvm-gnatmake -q -f -gnat2022 $opt \
+         ${switches[@]+"${switches[@]}"} "$file" > log 2>&1 &&
        check_output "$file" &&
        timeout 60 "./$main" > log 2>&1 && tail -1 log | grep -q ': PASS$'
     then

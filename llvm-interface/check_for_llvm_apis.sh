@@ -2,10 +2,14 @@
 set -u
 
 # Usage: check_for_llvm_apis.sh "path/to/llvm-config" "LLVM C++ flags"
+#
+# CXX is the C++ compiler; it has to use the C++ library that LLVM was
+# built with (default g++).
 
 llvm_config="$1"
 cxxflags="$2"
 ldflags=$($llvm_config  --libs all --ldflags --system-libs)
+cxx=${CXX:-g++}
 
 # The output defines.
 rm -f obj/def_*.h
@@ -25,7 +29,7 @@ using namespace llvm;
 $program
 EOF
 
-    if gcc $cxxflags $ldflags --syntax-only $filename 2> /dev/null; then
+    if $cxx $cxxflags -fsyntax-only $filename 2> /dev/null; then
 	echo "#define GNAT_LLVM_$defname" >obj/def_${defname}.h
     fi
 
@@ -56,7 +60,7 @@ int main ()
 }
 EOF
 
-    if g++ $cxxflags $filename $ldflags -o $exe; then
+    if $cxx $cxxflags $filename $ldflags -o $exe; then
 	export LD_LIBRARY_PATH=$($llvm_config --libdir):${LD_LIBRARY_PATH:-}
 	if $exe ; then
 	    echo "#define GNAT_LLVM_$defname" >obj/def_${defname}.h

@@ -55,6 +55,19 @@ endif
 
 GPRBUILD=gprbuild -v -XLLVM_Version=$(LLVM_VERSION) -XClang_Link_Lib=$(CLANG_LINK_LIB) -x
 
+# The compiler for our C++ sources. It has to use the C++ library that LLVM
+# was built with.
+LLVM_CXX=g++
+
+ifeq ($(shell uname -s),Darwin)
+  # On macOS, LLVM is built with Clang and libc++, the system's C++ library:
+  # compile our C++ sources with Clang too. GCC still links the compiler, for
+  # the Ada part, and must then not add its own libstdc++.
+  LLVM_CXX=clang++
+  GPRBUILD+=-XCXX_Compiler=clang++
+  LDFLAGS+=-nostdlib++ -lc++
+endif
+
 ifeq ($(OS),Windows_NT)
   LN_S=cp -p
   LDFLAGS+=-Wl,--stack=0x2000000
@@ -108,7 +121,7 @@ setup:
 	  $(LN_S) $(GNAT_SRC)/libgnat/$$f obj; \
 	done
 	./check_for_LLVM_aliasing_bug.sh "$(LLVM_CONFIG)"
-	./check_for_llvm_apis.sh "$(LLVM_CONFIG)" "$(LLVM_CXXFLAGS)"
+	CXX="$(LLVM_CXX)" ./check_for_llvm_apis.sh "$(LLVM_CONFIG)" "$(LLVM_CXXFLAGS)"
 	./configure_default_target.sh "$(llvm_target)" \
 	  "$(shell $(LLVM_CONFIG) --version)"
 
@@ -393,6 +406,19 @@ $(RTSDIR):
 	  cp $(GNAT_SRC)/cfsetxspeed-tmplt.c $(RTSDIR)/cfsetxspeed.c && \
 	  bash $(GNAT_SRC)/cfsetxspeed.sh cfsetxspeed-symbol-probe $(RTSDIR)/cfsetxspeed.c llvm-nm; \
 	fi
+# Name Clang as the C compiler of the macOS runtime: raise-gcc.c does not
+# compile with GCC there, because unwind.h and include/unwind-pe.h disagree on
+# a type. gprbuild would take GNAT's gcc if there is one, as it does not see
+# that Clang's arm64-apple-darwin is GNAT's aarch64-apple-darwin, and since
+# version 26 it never takes Clang for macOS.
+ifneq ($(findstring darwin,$(target_os)),)
+	for p in libgnat libgnarl; do \
+	  sed 's/^   package Compiler is$$/& for Driver ("C") use "clang";/' \
+	    $(RTSDIR)/$$p.gpr > $(RTSDIR)/$$p.gpr.tmp && \
+	  grep -q 'use "clang"' $(RTSDIR)/$$p.gpr.tmp && \
+	  $(MV) $(RTSDIR)/$$p.gpr.tmp $(RTSDIR)/$$p.gpr || exit 1; \
+	done
+endif
 
 # llvm-gcc normally links with the Clang binary found on the PATH. If a
 # different binary is needed (such as with our target-specific Clang binaries),
