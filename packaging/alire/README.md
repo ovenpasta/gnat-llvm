@@ -108,6 +108,10 @@ The bundled `clang` is a script that asks `xcrun` where the SDK is, unless
 `/usr/bin/clang` does the same. A clang that Apple did not build finds neither
 the C headers nor `libSystem` without it.
 
+The toolchain also has an `ar` and a `ranlib`, which are LLVM's. gprbuild takes
+the ones in `PATH`, and Apple's `ranlib` drops the members of a library that are
+not Mach-O, so a runtime for an embedded target would end up empty.
+
 ## Android
 
 The Android runtimes need the user's Android NDK, r28 or later, in

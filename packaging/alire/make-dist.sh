@@ -118,6 +118,12 @@ fi
 exec "${0%/*}/clang-real" "$@"
 EOF
       chmod +x "$STAGE/bin/clang"
+      #  gprbuild builds a library for the target "llvm" with the "ar" and the
+      #  "ranlib" of PATH.  Apple's ranlib only knows Mach-O: of a library for
+      #  an embedded target or wasm32 it drops every member, with a warning.
+      #  LLVM's tools know all formats.
+      ln -s llvm-ar "$STAGE/bin/ar"
+      ln -s llvm-ar "$STAGE/bin/ranlib"
    fi
    ln -s lld "$STAGE/bin/wasm-ld"
    ln -s lld "$STAGE/bin/ld.lld"
