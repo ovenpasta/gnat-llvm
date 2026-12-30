@@ -36,6 +36,7 @@ fi
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 failed=0 xpassed=0
+#  The bash of macOS, 3.2, calls an empty array unbound: hence ${a[@]+...}
 builder=(llvm-gnatmake) cargs=() largs=() args=() device=false
 
 #  On x86, an invalid integer division must raise an exception
@@ -103,7 +104,7 @@ run () {
         "cd $device_dir && chmod 755 $1 && ./$1 ${args[*]}" < /dev/null |
       tr -d '\r'
   else
-    timeout 120 "$out/$1" "${args[@]}"
+    timeout 120 "$out/$1" ${args[@]+"${args[@]}"}
   fi
 }
 
@@ -114,7 +115,8 @@ check () {
     log=$out/$main.log
     rm -f "$out/$main" "$out"/*.o "$out"/*.ali
     if ! (cd "$out" && "${builder[@]}" -q -f "$@" "$here/$main.adb" -o $main \
-            -cargs "${cargs[@]}" -largs "${largs[@]}") > "$log" 2>&1; then
+            -cargs ${cargs[@]+"${cargs[@]}"} \
+            -largs ${largs[@]+"${largs[@]}"}) > "$log" 2>&1; then
       cat "$log"
       echo "FAIL: $main $*: build"
       failed=1

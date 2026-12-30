@@ -6,7 +6,8 @@
 #  Environment:
 #    GNAT_LLVM     directory with llvm-gnatmake (default:
 #                  ../../llvm-interface/bin)
-#    CC            C compiler (default: gcc, as GNAT has it)
+#    CC            C compiler (default: gcc, as GNAT has it; on macOS clang,
+#                  as GCC emulates thread-local variables there)
 #
 #  Exit status: 0 if every program passed
 
@@ -18,7 +19,11 @@ out=$(mktemp -d) || exit 1
 trap 'rm -rf "${out:?}"' EXIT
 cd "$out" || exit 1
 
-"${CC:-gcc}" -shared -fPIC -o libtls_shared.so "$here/tls_shared.c" || exit 1
+case $(uname -s) in
+  Darwin) CC=${CC:-clang} ;;
+  *)      CC=${CC:-gcc} ;;
+esac
+"$CC" -shared -fPIC -o libtls_shared.so "$here/tls_shared.c" || exit 1
 
 failed=0
 for mode in "-fno-pic -no-pie" "-fPIE -pie"; do
