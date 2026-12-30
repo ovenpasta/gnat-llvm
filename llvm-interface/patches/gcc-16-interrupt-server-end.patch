@@ -1,0 +1,25 @@
+diff --git a/gcc/ada/libgnarl/s-interr.adb b/gcc/ada/libgnarl/s-interr.adb
+index be964c574..c0958c98c 100644
+--- a/gcc/ada/libgnarl/s-interr.adb
++++ b/gcc/ada/libgnarl/s-interr.adb
+@@ -1321,7 +1321,19 @@ package body System.Interrupts is
+ 
+                --  Inform the Interrupt_Manager of wakeup from above sigwait
+ 
+-               POP.Abort_Task (Interrupt_Manager_ID);
++               --  The signal may also be from the end of the program, which
++               --  aborts the Interrupt_Manager too. Its thread may have ended
++               --  then, and pthread_kill must not get such a thread: bionic
++               --  ends the program with a message. The thread can't end while
++               --  we have the lock and the task isn't terminated.
++
++               POP.Write_Lock (Interrupt_Manager_ID);
++
++               if Interrupt_Manager_ID.Common.State /= Terminated then
++                  POP.Abort_Task (Interrupt_Manager_ID);
++               end if;
++
++               POP.Unlock (Interrupt_Manager_ID);
+                POP.Write_Lock (Self_ID);
+ 
+             else

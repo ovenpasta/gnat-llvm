@@ -48,7 +48,7 @@ step_sources () {
             gcc-16-android-exetim-librt gcc-16-android-sysdep \
             gcc-16-arm-clang-raise-gcc gcc-16-android-arm-dorepr \
             gcc-16-android-abort-signal gcc-16-android-x86_64 \
-            gcc-16-foreign-thread-tasks; do
+            gcc-16-foreign-thread-tasks gcc-16-interrupt-server-end; do
       git -C "$LI/gcc" apply "$LI/patches/$p.patch"
    done
    ln -sfn gcc/gcc/ada "$LI/gnat_src"

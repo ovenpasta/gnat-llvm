@@ -191,6 +191,7 @@ In `patches/`, all candidates for GCC:
 | `arm-clang-unwind-h` | `tracebak.c` redefined what Clang's `unwind.h` has |
 | `arm-clang-raise-gcc` | exceptions on ARM: the EHABI personality routine with Clang, how LLVM writes the type table, forced unwinding with libunwind, and a signal in a function without a frame |
 | `foreign-thread-tasks` | see above |
+| `interrupt-server-end` | a program with an interrupt handler could end with `invalid pthread_t … passed to pthread_kill` |
 
 In the compiler: `Avoid_Broken_Fast_ISel` turns LLVM's fast instruction selector off
 for ARM, where it takes the static link from the wrong register.

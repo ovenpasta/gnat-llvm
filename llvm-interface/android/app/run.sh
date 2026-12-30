@@ -334,15 +334,19 @@ locked () {
                  grep -E '^ *(mIsShowing|showing)=true'" > /dev/null
 }
 
-#  Tap the middle of the screen, but only if our window has the focus
+#  Tap the middle of the screen, but only if our window has the focus. If
+#  another window keeps it, say which: the app gives up after 10 s.
 touch_app () {
-  local i
-  for i in 1 2 3 4 5 6; do
-    on_device "dumpsys window | grep mCurrentFocus |
-                 grep -qF '${packages[1]}/' &&
-               input tap 400 800" > /dev/null && return
+  local focus= end=$((SECONDS + 9))
+  while [ $SECONDS -lt $end ]; do
+    focus=$(on_device "dumpsys window | grep mCurrentFocus")
+    if [[ $focus == *"${packages[1]}/"* ]]; then
+      on_device "input tap 400 800" > /dev/null
+      return
+    fi
     sleep 0.5
   done
+  echo "info: not touched, another window has the focus: $focus"
 }
 
 device_abis=$(on_device "getprop ro.product.cpu.abilist") ||
@@ -412,11 +416,13 @@ for abi in "${abis[@]}"; do
   #  exception in the main loop.
   on_device "run-as ${packages[1]} sh -c 'mkdir -p files; touch files/test'"
   for i in 1 2 3; do
+    #  app_log starts at a whole second: not at the one in which the activity
+    #  before this one ended, as its last lines look like those of this one
+    [ $i = 1 ] || sleep 1
     start ${packages[1]} android.app.NativeActivity "PASS|FAIL|RESUME" 10
     touch_app
     for try in $(seq 15); do
       log=$(app_log)
-      #  The log may begin with the end of the activity before this one
       grep -qE "DONE: activity $i|ended after" <<< "$log" && break
       sleep 1
     done
