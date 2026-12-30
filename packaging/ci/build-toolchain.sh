@@ -81,7 +81,18 @@ llvm_make () {
          HOST_TARGET=$(uname -m | sed s/arm64/aarch64/)-apple-darwin24
          #  An LLVM that we built does not know where the SDK is, as Apple's
          #  does.  This tells its clang, and GNAT's gcc.
-         SDKROOT=${SDKROOT:-$(xcrun --show-sdk-path)}
+         #
+         #  GNAT's gcc links with ld-classic if xcrun finds one.  Xcode 27 has
+         #  none, and xcrun then finds the one of the Command Line Tools,
+         #  which may be too old to read the SDK of Xcode: take the SDK from
+         #  where the linker is.
+         if [ -z "${SDKROOT:-}" ]; then
+            CLT=/Library/Developer/CommandLineTools
+            case $(xcrun --find ld-classic 2>/dev/null) in
+               "$CLT"/*) SDKROOT=$(DEVELOPER_DIR=$CLT xcrun --show-sdk-path) ;;
+               *)        SDKROOT=$(xcrun --show-sdk-path) ;;
+            esac
+         fi
          export SDKROOT
          #  LLVM was built with Apple's clang and libc++ (build-llvm.sh), so
          #  GNAT's g++, which links the compiler, must not add libstdc++.
