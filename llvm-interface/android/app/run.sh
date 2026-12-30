@@ -416,7 +416,8 @@ for abi in "${abis[@]}"; do
     touch_app
     for try in $(seq 15); do
       log=$(app_log)
-      grep -qE "DONE: |ended after" <<< "$log" && break
+      #  The log may begin with the end of the activity before this one
+      grep -qE "DONE: activity $i|ended after" <<< "$log" && break
       sleep 1
     done
     echo "$log" > "$out/activity.$abi.$i.log"
