@@ -281,7 +281,17 @@ package body GNATLLVM.Records.Debug is
                Unop (Code, Get_Node_Op1 (Val));
 
             when Discrim_Val =>
-               Discriminant (Get_Node_Op1 (Val));
+
+               --  The bound of an array has no type to look in. Only the
+               --  expander makes one that computes with a discriminant: that
+               --  of the stack inside the record of a task whose
+               --  Storage_Size is its discriminant.
+
+               if No (Original_Type) then
+                  Could_Not_Convert := True;
+               else
+                  Discriminant (Get_Node_Op1 (Val));
+               end if;
 
             when Dynamic_Val =>
                Variable (Get_Node_Op1 (Val));
