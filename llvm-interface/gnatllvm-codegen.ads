@@ -31,8 +31,10 @@ package GNATLLVM.Codegen is
    Code_Generation : Code_Generation_Kind := Write_Object;
    --  Type of code generation we're doing
 
-   Emit_C          : Boolean        := CCG;
-   --  True if -emit-c was specified explicitly or CCG set
+   Emit_C          : Boolean        := Options.CCG;
+   --  True if -emit-c was specified explicitly or CCG set. The
+   --  name of the package is needed: compiled for wasm32 with -gnatn,
+   --  CCG.Environment takes a plain CCG for its parent package.
 
    Use_FE_Data     : Boolean        := Emit_C;
    --  Use Front End data to help C code generation
