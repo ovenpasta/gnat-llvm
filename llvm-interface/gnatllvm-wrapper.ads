@@ -16,6 +16,7 @@
 ------------------------------------------------------------------------------
 
 with System;
+with stddef_h;
 with LLVM.Debug_Info; use LLVM.Debug_Info;
 
 package GNATLLVM.Wrapper is
@@ -1041,9 +1042,9 @@ package GNATLLVM.Wrapper is
 
    function DI_Create_Expression_With_Variables (Builder : DI_Builder_T;
                                                  Expr : access uint64_t;
-                                                 Expr_Len : uint64_t;
+                                                 Expr_Len : stddef_h.size_t;
                                                  Vars : access Metadata_T;
-                                                 Vars_Len : uint64_t)
+                                                 Vars_Len : stddef_h.size_t)
      return Metadata_T
      with Import => True, Convention => C,
           External_Name => "Create_Expression_With_Variables";
