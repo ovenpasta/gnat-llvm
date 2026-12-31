@@ -158,6 +158,11 @@ EOF
     #  For the test of the NativeActivity: awake and unlocked
     "$adb" -s $serial shell "svc power stayon true; input keyevent WAKEUP
                              wm dismiss-keyguard; input keyevent MENU"
+    #  Right after booting, the launcher may be too slow to answer. The dialog
+    #  that says so would keep the focus, and the app under test gets no touch:
+    #  show no such dialogs, and close one that is there already.
+    "$adb" -s $serial shell "settings put global hide_error_dialogs 1
+      am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS" > /dev/null
     echo "emulator with API level $api ready after $SECONDS s" ;;
 
   stop)

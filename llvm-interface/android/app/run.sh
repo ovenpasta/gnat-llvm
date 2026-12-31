@@ -335,7 +335,8 @@ locked () {
 }
 
 #  Tap the middle of the screen, but only if our window has the focus. If
-#  another window keeps it, say which: the app gives up after 10 s.
+#  another window keeps it, say which: the app gives up after 10 s. The dialog
+#  about another app that crashed or doesn't answer stays until it is closed.
 touch_app () {
   local focus= end=$((SECONDS + 9))
   while [ $SECONDS -lt $end ]; do
@@ -344,6 +345,11 @@ touch_app () {
       on_device "input tap 400 800" > /dev/null
       return
     fi
+    case $focus in
+      *"Application Not Responding: "* | *"Application Error: "*)
+        on_device "am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS" \
+          > /dev/null ;;
+    esac
     sleep 0.5
   done
   echo "info: not touched, another window has the focus: $focus"
