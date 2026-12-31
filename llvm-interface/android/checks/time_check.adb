@@ -113,7 +113,10 @@ procedure Time_Check is
       Last   : RT.Time := Start;
       Next   : RT.Time := Start;
       Worst  : RT.Time_Span := RT.Time_Span_Zero;
-      Early  : Boolean := False;
+      After  : RT.Time;
+      Early  : Natural := 0;
+      First  : Natural := 0;
+      Most   : RT.Time_Span := RT.Time_Span_Zero;
       Back   : Boolean := False;
       Event  : RT.Timing_Events.Timing_Event;
       Gone   : Boolean;
@@ -134,16 +137,38 @@ procedure Time_Check is
       for J in 1 .. 50 loop
          Next := RT.Clock + RT.Milliseconds (5);
          delay until Next;
-         Early := Early or else RT.Clock < Next;
-         if RT.Clock - Next > Worst then
-            Worst := RT.Clock - Next;
+         After := RT.Clock;
+
+         if After < Next then
+            Early := Early + 1;
+
+            if Early = 1 then
+               First := J;
+            end if;
+
+            if Next - After > Most then
+               Most := Next - After;
+            end if;
+
+         elsif After - Next > Worst then
+            Worst := After - Next;
          end if;
       end loop;
 
-      Report ("delay until, Real_Time", not Early
+      Report ("delay until, Real_Time", Early = 0
               and then Worst < RT.Seconds (1));
       Info ("latest wake-up" & RT.To_Duration (Worst)'Image & " s, Tick"
             & RT.To_Duration (RT.Tick)'Image & " s");
+
+      --  A wake-up before the time fails the check. To tell a clock that
+      --  differs a little between processors from a wait that ends too
+      --  soon, say how many there were and how early.
+
+      if Early > 0 then
+         Info ("early wake-ups:" & Early'Image & " of 50, the first in round"
+               & First'Image & ", at most" & RT.To_Duration (Most)'Image
+               & " s before the time");
+      end if;
 
       RT.Split (RT.Time_Of (5, RT.Milliseconds (250)), Secs, Rest);
       Report ("Split and Time_Of", Integer (Secs) = 5

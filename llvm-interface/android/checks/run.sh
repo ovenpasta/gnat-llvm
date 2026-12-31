@@ -188,8 +188,8 @@ fi
 
 runs=0
 [ $# != 0 ] ||
-  set -- os_check time_check socket_check tasking_check final_check \
-         number_check int128_check
+  set -- os_check time_check socket_check tasking_check end_check \
+         final_check number_check int128_check
 for main; do
   if [ $main = int128_check ] && [ "${ANDROID_ABI:-}" = armeabi-v7a ]; then
     echo "SKIPPED: $main (32-bit targets have no 128-bit types)"
@@ -233,6 +233,8 @@ for main; do
           fail "$main, time zone of the device"
         fi
       fi ;;
+    end_check)
+      run $main "" 100 ;;
     final_check)
       run $main "" ""
       run $main "" exception
